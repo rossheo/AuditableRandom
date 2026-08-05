@@ -46,8 +46,24 @@ counter      = hash64의 하위 32비트
 block = ChaCha20_Block(key = seed, nonce, counter)   // RFC 8439 §2.3, 64바이트
 ```
 
-라이브러리의 구현은 RFC 8439 §2.3.2 테스트 벡터로 검증되어 있다(`ChaCha20BlockTests`).
+블록 함수 자체는 RFC 8439와 **완전히 동일하다**(20라운드, 상수 `expand 32-byte k`, 키·논스 리틀엔디안 적재,
+출력 리틀엔디안 직렬화). 구현은 §2.3.2와 Appendix A.1 테스트 벡터, 그리고 스펙에서 직접 옮긴
+스칼라 참조 구현과의 차등 비교로 검증되어 있다(`ChaCha20BlockTests`, `ChaCha20ReferenceTests`).
 라이브러리로 직접 재현하려면 `AuditableRandom.GetBlockChaCha20(seed, userId, tick)`을 호출한다.
+
+> **다른 ChaCha20 라이브러리로 재현할 때: 초기 counter를 지정할 수 있어야 한다.**
+> RFC 8439 §2.4의 스트림 암호 구성은 counter를 0이나 1에서 시작하지만, 이 라이브러리는
+> §2.2에서 정한 대로 **userId 해시의 하위 32비트**를 초기 counter로 쓴다. 블록 함수(§2.3)의 정당한 사용이지만,
+> counter를 고정값으로만 두는 API로는 재현할 수 없다. 임의 초기 counter를 받는 API를 써야 한다.
+>
+> | 라이브러리 | 초기 counter 지정 방법 |
+> |---|---|
+> | libsodium | `crypto_stream_chacha20_ietf_xor_ic(...)`의 `ic` 인자 (IETF 변형: 12바이트 nonce) |
+> | OpenSSL `EVP_chacha20` | 16바이트 IV = counter(4바이트 **리틀엔디안**) ‖ nonce(12바이트) |
+> | Python `cryptography` | 16바이트 nonce = counter(4바이트 리틀엔디안) ‖ nonce(12바이트) |
+> | Go `x/crypto/chacha20` | `NewUnauthenticatedCipher` 후 `SetCounter(...)` |
+>
+> keystream만 필요하므로 평문에 0을 XOR하거나(암호화 API만 있는 경우) keystream 생성 API를 쓴다.
 
 ### 2.4 임의 길이(Fill)의 멀티블록
 
@@ -89,11 +105,17 @@ raw 수락 ⇔ low ≥ threshold        // 거부되면 블록의 다음 워드�
 | `NextUInt32(userId)` / `NextInt32(userId)` (전 범위) | 앞 4바이트 **big-endian** → `raw`(UInt32) | 거부·축소 없음. `UInt32`는 `raw` 그대로, `Int32`는 `unchecked((int)raw)`(2의 보수 재해석) |
 | `NextUInt64(userId)` / `NextInt64(userId)` (전 범위) | 앞 8바이트 **big-endian** → `raw`(UInt64) | 거부·축소 없음. `UInt64`는 `raw` 그대로, `Int64`는 `unchecked((long)raw)`(2의 보수 재해석) |
 | `NextDouble(userId)` | 앞 8바이트 big-endian → `raw` | `(raw >> 11) × 2⁻⁵³` |
-| `NextSingle(userId)` | 앞 4바이트 big-endian → `raw` | `(raw >> 9) × 2⁻²³` |
+| `NextSingle(userId)` | 앞 4바이트 big-endian → `raw` | `(raw >> 8) × 2⁻²⁴` |
 | `Hits(userId, numerator, denominator)` | `NextInt32(userId, denominator)`와 동일 | 뽑힌 값이 `numerator` 미만이면 명중(`true`). 명중 확률은 정확히 `numerator/denominator` |
 | `Hits(userId, probability)` (부동소수) | `NextDouble(userId)`와 동일(앞 8바이트) | 뽑힌 값이 `probability` 미만이면 명중(`true`). 거부 없이 직접 재현 |
 | `[min, max)` 범위 오버로드 | 위와 동일 | `range = max − min`으로 뽑은 값에 `min`을 더한다 |
 | `Shuffle` | — | **감사/재현 대상이 아니다** (tick을 반환하지 않음) |
+
+> **부동소수 유도는 반올림이 없다.** `raw >> 11`은 `[0, 2⁵³)`, `raw >> 8`은 `[0, 2²⁴)` 정수이고
+> 각각 `double`(유효자릿수 53)·`float`(24)로 정확히 변환된다. 곱하는 `2⁻⁵³`·`2⁻²⁴`은 2의 거듭제곱이라
+> 지수만 바꾼다. 따라서 IEEE 754를 따르는 어떤 언어로 구현해도 **비트 단위로 동일한 값**이 나온다.
+> 다른 언어로 재현할 때 정수 시프트 결과를 부동소수로 변환한 뒤 2의 거듭제곱을 곱하는 순서를 지키면 된다
+> (나눗셈이나 더 넓은 폭을 거쳐 좁히면 값이 달라질 수 있다).
 
 ### 3.3 참조 구현 (C#)
 

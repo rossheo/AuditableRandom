@@ -613,6 +613,20 @@ public class InitializeTests
 		byte[] u64Block = AuditableRandom.GetBlockChaCha20(seed, "full-user", u64Tick);
 		Assert.Equal(BinaryPrimitives.ReadUInt64BigEndian(u64Block), u64Full);
 
+		// 부동소수 유도식(AUDIT.md §3.2)을 고정한다. 거부 없이 블록 앞 4/8바이트를 쓰므로
+		// 저장된 tick만으로 비트 단위 재현이 가능해야 한다. 향후 최적화가 계약을 조용히
+		// 바꾸면(예: 시프트 폭 변경) 여기서 잡힌다.
+		float single = AuditableRandom.NextSingle("float-user", out Int64 singleTick);
+		Assert.True(singleTick > resume);
+		byte[] singleBlock = AuditableRandom.GetBlockChaCha20(seed, "float-user", singleTick);
+		UInt32 singleRaw = BinaryPrimitives.ReadUInt32BigEndian(singleBlock);
+		Assert.Equal((singleRaw >> 8) * (1.0f / (1U << 24)), single);
+
+		double dbl = AuditableRandom.NextDouble("float-user", out Int64 dblTick);
+		byte[] dblBlock = AuditableRandom.GetBlockChaCha20(seed, "float-user", dblTick);
+		UInt64 dblRaw = BinaryPrimitives.ReadUInt64BigEndian(dblBlock);
+		Assert.Equal((dblRaw >> 11) * (1.0 / (1UL << 53)), dbl);
+
 		// 무인자 오버로드(빈 userId)도 같은 계약을 따른다.
 		UInt64 u64Empty = AuditableRandom.NextUInt64(out Int64 u64EmptyTick);
 		byte[] u64EmptyBlock = AuditableRandom.GetBlockChaCha20(seed, string.Empty, u64EmptyTick);
@@ -844,6 +858,31 @@ public class ShuffleValidationTests
 }
 
 /// <summary>
+/// 추출 메서드의 userId null 검증. tick은 프로세스 전역에서 유일한 자원이라
+/// 실패할 호출이 이를 소모해서는 안 되므로, null 검증은 tick 발급(과 초기화 검사)보다 먼저 일어난다.
+/// 그 순서 덕분에 Initialize() 없이도 InvalidOperationException이 아닌 ArgumentNullException이 나온다.
+/// </summary>
+public class NullUserIdValidationTests
+{
+	[Fact]
+	public void NullUserId_ThrowsArgumentNull_BeforeConsumingTick()
+	{
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextUInt32(null!, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextUInt32(null!, 10u, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextUInt64(null!, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextUInt64(null!, 10UL, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextInt32(null!, 10, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextInt64(null!, 10L, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextDouble(null!, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextSingle(null!, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Hits(null!, 1, 2, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Hits(null!, 0.5, out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.GetBlockChaCha20(null!, new byte[64], out _));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Fill(null!, new byte[16], out _));
+	}
+}
+
+/// <summary>
 /// Initialize 인자 검증. 검증 실패는 1회 한정 초기화 기회를 소모하지 않아야 하므로
 /// (검증이 CAS보다 먼저 수행됨) 전역 초기화 여부와 무관하게 독립 실행된다.
 /// </summary>
@@ -856,6 +895,61 @@ public class InitializeValidationTests
 		Assert.Throws<ArgumentException>(() => AuditableRandom.Initialize(new byte[31]));          // 배열 오버로드
 		Assert.Throws<ArgumentException>(() => AuditableRandom.Initialize(new byte[33].AsSpan())); // Span 오버로드
 		Assert.Throws<ArgumentOutOfRangeException>(() => AuditableRandom.Initialize(new byte[32].AsSpan(), -1L));
+	}
+}
+
+/// <summary>
+/// 부동소수 유도식의 경계·정확도를 고정한다. 시프트 폭(24/53)이 각 타입이 반올림 없이 담을 수
+/// 있는 최대치라는 근거를 실행 가능한 형태로 남긴다. 순수 산술이라 전역 상태와 무관하게 독립 실행된다.
+/// </summary>
+public class FloatingPointDerivationTests
+{
+	[Fact]
+	public void NextSingle_Formula_IsExact_AndStaysBelowOne()
+	{
+		// raw의 양 극단으로 [0, 1) 반개구간을 확인한다.
+		Assert.Equal(0.0f, (0u >> 8) * (1.0f / (1U << 24)));
+
+		float max = (UInt32.MaxValue >> 8) * (1.0f / (1U << 24));
+		Assert.Equal(1.0f - (1.0f / (1U << 24)), max); // = 1 − 2⁻²⁴, 정확히 표현됨
+		Assert.True(max < 1.0f, "최댓값이 1.0f로 반올림되면 [0, 1) 계약이 깨진다");
+
+		// 반올림이 없으므로 2²⁴를 도로 곱하면 원래 정수가 손실 없이 복원된다.
+		foreach (UInt32 raw in new UInt32[] { 0u, 1u << 8, 0x7FFFFFFFu, 0x80000000u, UInt32.MaxValue })
+		{
+			float value = (raw >> 8) * (1.0f / (1U << 24));
+			Assert.Equal(raw >> 8, (UInt32)(value * (1U << 24)));
+		}
+	}
+
+	[Fact]
+	public void TwentyFiveBits_WouldRound_WhichIsWhyTwentyFourIsTheCap()
+	{
+		// float의 유효자릿수는 24비트라 2²⁴를 넘는 홀수는 표현할 수 없다.
+		// 25비트를 쓰면(raw >> 7) 이 반올림 때문에 분포가 균등하지 않게 된다.
+		const UInt32 maxOf25Bits = (1u << 25) - 1; // 33,554,431
+		Assert.NotEqual(maxOf25Bits, (UInt32)(float)maxOf25Bits);
+		Assert.Equal(1u << 25, (UInt32)(float)maxOf25Bits); // 위로 반올림된다
+
+		// 24비트까지는 모든 정수가 정확하다.
+		const UInt32 maxOf24Bits = (1u << 24) - 1;
+		Assert.Equal(maxOf24Bits, (UInt32)(float)maxOf24Bits);
+	}
+
+	[Fact]
+	public void NextDouble_Formula_IsExact_AndStaysBelowOne()
+	{
+		Assert.Equal(0.0, (0UL >> 11) * (1.0 / (1UL << 53)));
+
+		double max = (UInt64.MaxValue >> 11) * (1.0 / (1UL << 53));
+		Assert.Equal(1.0 - (1.0 / (1UL << 53)), max);
+		Assert.True(max < 1.0);
+
+		foreach (UInt64 raw in new UInt64[] { 0UL, 1UL << 11, 0x7FFFFFFFFFFFFFFFUL, UInt64.MaxValue })
+		{
+			double value = (raw >> 11) * (1.0 / (1UL << 53));
+			Assert.Equal(raw >> 11, (UInt64)(value * (1UL << 53)));
+		}
 	}
 }
 

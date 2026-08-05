@@ -20,7 +20,13 @@
   갈 수 있으므로, **같은 seed로 재시작**하는 경우 직전 실행의 최대 `tick`을 영속화했다가
   `Initialize(seed, resumeAfterTick:)`로 넘겨 tick 겹침을 막아야 한다. (자세한 내용은 README의
   "재시작 간 nonce 유일성 보장" 참조.)
-- **리틀엔디안 전제.** 빅엔디안 환경으로 이식하면 출력이 달라져 재현이 깨진다.
+- **재현 오버로드를 생성 경로로 쓰지 말 것.** `tick`을 인자로 받는 오버로드
+  (`GetBlockChaCha20(userId, tick)`, `Fill(userId, tick, ...)`, 그리고 명시 seed를 받는 같은 계열)는
+  **감사 로그의 사후 재현 전용**이다. 라이브러리가 발급한 tick이 아니라 호출자가 정한 값을 넘기면
+  nonce 유일성 보장이 사라져 같은 `(seed, nonce)`로 keystream이 재사용될 수 있다.
+  새 난수가 필요하면 반드시 tick을 **반환하는** 경로(`out Int64 tick`)를 쓴다.
+- **리틀엔디안 전용.** 빅엔디안 환경에서는 조용히 다른 keystream이 나와 재현이 깨지므로,
+  타입 초기화 시점에 `PlatformNotSupportedException`을 던진다.
 
 ## 지원 버전
 

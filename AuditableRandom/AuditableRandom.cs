@@ -53,6 +53,26 @@ public static class AuditableRandom
 	private static bool _seedRegistered;
 
 	/// <summary>
+	/// 리틀엔디안 플랫폼인지 검증한다. 키/논스 적재, 블록 출력 직렬화, userId의 UTF-16 해싱이 모두
+	/// 리틀엔디안 메모리 표현에 의존하므로, 빅엔디안에서는 예외 없이 "다른" keystream이 나와
+	/// 감사 재현(docs/AUDIT.md)이 조용히 깨진다. 그럴듯하지만 틀린 값을 내놓느니 타입 초기화에서 실패시킨다.
+	/// </summary>
+	/// <remarks>
+	/// 정적 필드 이니셜라이저가 아니라 정적 생성자에 두었다. beforefieldinit이면 초기화가 정적 필드
+	/// 첫 접근까지 지연될 수 있는데, 전역 seed를 쓰지 않는 경로(<c>GetBlockChaCha20(seed, ...)</c>)는
+	/// 정적 필드를 건드리지 않아 검증이 누락될 수 있기 때문이다.
+	/// </remarks>
+	static AuditableRandom()
+	{
+		if (!BitConverter.IsLittleEndian)
+		{
+			throw new PlatformNotSupportedException(
+				"AuditableRandom은 리틀엔디안 플랫폼에서만 동작합니다. " +
+				"빅엔디안에서는 keystream이 감사 명세(docs/AUDIT.md)와 달라집니다.");
+		}
+	}
+
+	/// <summary>
 	/// ChaCha20 seed(32바이트)를 등록한다. 프로세스 수명 동안 한 번만 호출할 수 있다.
 	/// </summary>
 	/// <exception cref="ArgumentNullException">seed가 null인 경우</exception>
@@ -114,8 +134,11 @@ public static class AuditableRandom
 	}
 
 	/// <summary>
-	/// <see cref="Initialize(byte[])"/>가 호출되어 seed가 등록되었는지 여부.
+	/// <c>Initialize</c> 오버로드(<see cref="Initialize(byte[])"/>, <see cref="Initialize(byte[], Int64)"/>,
+	/// <see cref="Initialize(ReadOnlySpan{byte})"/>, <see cref="Initialize(ReadOnlySpan{byte}, Int64)"/>) 중
+	/// 하나가 성공해 seed가 등록되었는지 여부.
 	/// 전역 seed 경로(NextInt32/NextDouble/Shuffle 등)는 등록 후에만 사용할 수 있다.
+	/// 명시 seed 오버로드(<see cref="GetBlockChaCha20(byte[], string, Int64)"/> 등)는 이 값과 무관하게 동작한다.
 	/// </summary>
 	public static bool IsInitialized => Volatile.Read(ref _seedRegistered);
 
@@ -162,7 +185,14 @@ public static class AuditableRandom
 		return (Int32)((Int64)minInclusive + value);
 	}
 
-	/// <summary>빈 사용자로 전체 범위 <c>[Int32.MinValue, Int32.MaxValue]</c> 정수를 뽑는다.</summary>
+	/// <summary>
+	/// 빈 사용자로 전체 범위 <c>[Int32.MinValue, Int32.MaxValue]</c> 정수를 뽑는다.
+	/// <para>
+	/// <b>주의:</b> <see cref="Random.Next()"/>는 음수를 반환하지 않지만 이 메서드는 <b>음수를 반환한다</b>.
+	/// <see cref="Random"/>에서 이식할 때는 컴파일 오류 없이 동작만 달라지므로,
+	/// 음이 아닌 값이 필요하면 <see cref="NextInt32(Int32)"/>(예: <c>NextInt32(Int32.MaxValue)</c>)를 쓴다.
+	/// </para>
+	/// </summary>
 	public static Int32 NextInt32() =>
 		NextInt32(string.Empty, out _);
 
@@ -181,7 +211,14 @@ public static class AuditableRandom
 	public static Int32 NextInt32(string userId, out Int64 tick) =>
 		unchecked((Int32)NextUInt32(userId, out tick));
 
-	/// <summary>빈 사용자로 전체 범위 <c>[Int64.MinValue, Int64.MaxValue]</c> 64비트 정수를 뽑는다.</summary>
+	/// <summary>
+	/// 빈 사용자로 전체 범위 <c>[Int64.MinValue, Int64.MaxValue]</c> 64비트 정수를 뽑는다.
+	/// <para>
+	/// <b>주의:</b> <see cref="Random.NextInt64()"/>는 음수를 반환하지 않지만 이 메서드는 <b>음수를 반환한다</b>.
+	/// <see cref="Random"/>에서 이식할 때는 컴파일 오류 없이 동작만 달라지므로,
+	/// 음이 아닌 값이 필요하면 <see cref="NextInt64(Int64)"/>(예: <c>NextInt64(Int64.MaxValue)</c>)를 쓴다.
+	/// </para>
+	/// </summary>
 	public static Int64 NextInt64() =>
 		NextInt64(string.Empty, out _);
 
@@ -261,7 +298,7 @@ public static class AuditableRandom
 	/// </summary>
 	public static UInt32 NextUInt32(string userId, out Int64 tick)
 	{
-		ThrowIfNotInitialized();
+		ThrowIfNotReady(userId);
 		Span<byte> block = stackalloc byte[BlockSize];
 		tick = GetUniqueExecutionTicks();
 		FillBlock(userId, tick, block);
@@ -297,7 +334,7 @@ public static class AuditableRandom
 	public static UInt32 NextUInt32(string userId, UInt32 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfZero(maxExclusive);
-		ThrowIfNotInitialized();
+		ThrowIfNotReady(userId);
 		Span<byte> block = stackalloc byte[BlockSize];
 		while (true)
 		{
@@ -345,7 +382,7 @@ public static class AuditableRandom
 	/// </summary>
 	public static UInt64 NextUInt64(string userId, out Int64 tick)
 	{
-		ThrowIfNotInitialized();
+		ThrowIfNotReady(userId);
 		Span<byte> block = stackalloc byte[BlockSize];
 		tick = GetUniqueExecutionTicks();
 		FillBlock(userId, tick, block);
@@ -381,7 +418,7 @@ public static class AuditableRandom
 	public static UInt64 NextUInt64(string userId, UInt64 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfZero(maxExclusive);
-		ThrowIfNotInitialized();
+		ThrowIfNotReady(userId);
 		Span<byte> block = stackalloc byte[BlockSize];
 		while (true)
 		{
@@ -426,7 +463,7 @@ public static class AuditableRandom
 	/// <summary>userId에 바인딩해 <c>[0, 1)</c> 배정밀도 실수(53비트 해상도)를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
 	public static double NextDouble(string userId, out Int64 tick)
 	{
-		ThrowIfNotInitialized();
+		ThrowIfNotReady(userId);
 		Span<byte> block = stackalloc byte[BlockSize];
 		tick = GetUniqueExecutionTicks();
 		FillBlock(userId, tick, block);
@@ -446,15 +483,32 @@ public static class AuditableRandom
 	public static float NextSingle(string userId) =>
 		NextSingle(userId, out _);
 
-	/// <summary>userId에 바인딩해 <c>[0, 1)</c> 단정밀도 실수(24비트 해상도)를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
+	/// <summary>
+	/// userId에 바인딩해 <c>[0, 1)</c> 단정밀도 실수(24비트 해상도)를 뽑고 감사용 <paramref name="tick"/>을 받는다.
+	/// </summary>
+	/// <remarks>
+	/// 24비트는 <see cref="float"/>이 반올림 없이 담을 수 있는 최대 폭이다(유효자릿수 24 = 저장 23 + 암묵적 1).
+	/// <c>raw >> 8</c>은 <c>[0, 2²⁴)</c> 정수라 float으로 정확히 변환되고, <c>2⁻²⁴</c>은 2의 거듭제곱이라
+	/// 곱셈이 지수만 바꾼다. 따라서 전 과정에 반올림이 없고 IEEE 754 플랫폼에서 비트 단위로 동일하다.
+	/// 최댓값도 <c>1 − 2⁻²⁴</c>로 정확히 표현되어 <c>[0, 1)</c> 반개구간이 깨지지 않는다.
+	/// <para>
+	/// 25비트(<c>raw >> 7</c>)부터는 2²⁴를 넘는 홀수가 표현 불가라 정수→float 변환에서 반올림이 일어나고
+	/// 분포가 균등하지 않게 된다. 즉 24가 안전한 상한이며, 이보다 줄이면(예: 23비트)
+	/// 편향은 없지만 도달 가능한 float의 절반을 버리게 된다.
+	/// </para>
+	/// <para>
+	/// <see cref="NextDouble(string, out Int64)"/>가 double의 전 정밀도(53비트)를 쓰는 것과 같은 원칙이다.
+	/// 유도식은 <c>docs/AUDIT.md</c>가 고정한 재현 명세의 일부이므로 바꾸면 감사 재현이 깨진다.
+	/// </para>
+	/// </remarks>
 	public static float NextSingle(string userId, out Int64 tick)
 	{
-		ThrowIfNotInitialized();
+		ThrowIfNotReady(userId);
 		Span<byte> block = stackalloc byte[BlockSize];
 		tick = GetUniqueExecutionTicks();
 		FillBlock(userId, tick, block);
 		UInt32 raw = BinaryPrimitives.ReadUInt32BigEndian(block[..4]);
-		return (raw >> 9) * (1.0f / (1U << 23));
+		return (raw >> 8) * (1.0f / (1U << 24));
 	}
 
 	/// <summary>빈 사용자로 확률 <c>numerator/denominator</c>로 명중(당첨) 여부를 뽑는다.</summary>
@@ -538,6 +592,12 @@ public static class AuditableRandom
 	/// 셔플 결과는 감사/재현 대상이 아니므로(틱을 저장하지 않음)
 	/// 한 ChaCha20 블록(16워드)을 여러 스왑에 재사용해 블록 생성을 줄인다.
 	/// </summary>
+	/// <remarks>
+	/// 인자 검증(null)은 원소 수와 무관하게 즉시 수행하지만, 초기화 검사는 RNG를 실제로 쓸 때만 한다.
+	/// 따라서 원소가 1개 이하면 스왑이 없어 <c>Initialize()</c> 없이도 성공한다(no-op은 no-op으로 유지).
+	/// </remarks>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/> 또는 <paramref name="list"/>가 null인 경우</exception>
+	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
 	public static void Shuffle<T>(string userId, IList<T> list)
 	{
 		// 원소가 1개 이하라 스왑이 없어도 null 인자는 일관되게 즉시 거부한다.
@@ -575,6 +635,9 @@ public static class AuditableRandom
 	/// <see cref="Shuffle{T}(string, IList{T})"/>의 Span 오버로드. 인터페이스 가상 호출이 없어 더 빠르며,
 	/// 배열·List(<see cref="System.Runtime.InteropServices.CollectionsMarshal.AsSpan{T}(List{T})"/>) 등에 직접 적용할 수 있다.
 	/// </summary>
+	/// <inheritdoc cref="Shuffle{T}(string, IList{T})" path="/remarks"/>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/>가 null인 경우</exception>
+	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
 	public static void Shuffle<T>(string userId, Span<T> span)
 	{
 		// 원소가 1개 이하라 스왑이 없어도 null userId는 일관되게 즉시 거부한다.
@@ -678,7 +741,7 @@ public static class AuditableRandom
 	public static void GetBlockChaCha20(string userId, Span<byte> destination, out Int64 tick)
 	{
 		ThrowIfBlockBufferTooSmall(destination);
-		ThrowIfNotInitialized();
+		ThrowIfNotReady(userId);
 		tick = GetUniqueExecutionTicks();
 		FillBlock(userId, tick, destination);
 	}
@@ -687,6 +750,7 @@ public static class AuditableRandom
 	/// 저장된 (tick, userId)로 keystream 블록을 결정론적으로 재생성한다(Audit 재현용).
 	/// 생성 당시와 동일한 seed가 등록되어 있어야 같은 결과가 나온다.
 	/// </summary>
+	/// <inheritdoc cref="GetBlockChaCha20(string, Int64, Span{byte})" path="/remarks"/>
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
 	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우(생성 경로는 음수 tick을 발급하지 않으므로 손상된 감사 로그)</exception>
@@ -701,6 +765,12 @@ public static class AuditableRandom
 	/// <summary>
 	/// 저장된 (tick, userId)로 keystream 블록을 <paramref name="destination"/>에 결정론적으로 재생성한다(무할당, Audit 재현용).
 	/// </summary>
+	/// <remarks>
+	/// <b>재현 전용이다.</b> 여기에 넘기는 <paramref name="tick"/>은 라이브러리가 발급해 감사 로그에 저장해 둔 값이어야 한다.
+	/// 호출자가 임의로 정한 tick을 넘겨 새 난수를 만드는 용도로 쓰면 nonce 유일성이 깨져
+	/// 같은 <c>(seed, nonce)</c>로 keystream이 재사용될 수 있다.
+	/// 새 난수가 필요하면 tick을 <b>반환하는</b> 오버로드(<see cref="GetBlockChaCha20(string, out Int64)"/>)를 쓴다.
+	/// </remarks>
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
 	/// <param name="destination">최소 64바이트 출력 버퍼</param>
@@ -718,6 +788,7 @@ public static class AuditableRandom
 	/// 명시한 seed로 keystream 블록을 결정론적으로 재생성한다(과거 시드 재현용).
 	/// 전역 상태와 무관하게 동작하므로 Initialize() 없이도 호출할 수 있다.
 	/// </summary>
+	/// <inheritdoc cref="GetBlockChaCha20(string, Int64, Span{byte})" path="/remarks"/>
 	/// <param name="seed">생성 당시 사용한 32바이트 seed</param>
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
@@ -734,6 +805,7 @@ public static class AuditableRandom
 	/// 명시한 seed로 keystream 블록을 <paramref name="destination"/>에 결정론적으로 재생성한다(무할당, 과거 시드 재현용).
 	/// 전역 상태와 무관하게 동작하므로 Initialize() 없이도 호출할 수 있다.
 	/// </summary>
+	/// <inheritdoc cref="GetBlockChaCha20(string, Int64, Span{byte})" path="/remarks"/>
 	/// <param name="seed">생성 당시 사용한 32바이트 seed</param>
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
@@ -743,8 +815,8 @@ public static class AuditableRandom
 	/// <exception cref="ArgumentException">seed가 32바이트가 아니거나 destination이 64바이트 미만인 경우</exception>
 	public static void GetBlockChaCha20(byte[] seed, string userId, Int64 tick, Span<byte> destination)
 	{
-		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ArgumentNullException.ThrowIfNull(seed);
+		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfInvalidSeedLength(seed);
 		ThrowIfBlockBufferTooSmall(destination);
 		FillBlock(seed, userId, tick, destination);
@@ -762,7 +834,7 @@ public static class AuditableRandom
 	/// <exception cref="InvalidOperationException">Initialize()가 호출되지 않은 경우</exception>
 	public static void Fill(string userId, Span<byte> destination, out Int64 tick)
 	{
-		ThrowIfNotInitialized();
+		ThrowIfNotReady(userId);
 		tick = GetUniqueExecutionTicks();
 		Fill(userId, tick, destination);
 	}
@@ -771,6 +843,12 @@ public static class AuditableRandom
 	/// 저장된 (tick, userId)로 keystream을 <paramref name="destination"/> 전체에 결정론적으로 재생성한다(Audit 재현용).
 	/// 생성 당시와 동일한 seed가 등록되어 있어야 같은 결과가 나온다.
 	/// </summary>
+	/// <remarks>
+	/// <b>재현 전용이다.</b> 여기에 넘기는 <paramref name="tick"/>은 라이브러리가 발급해 감사 로그에 저장해 둔 값이어야 한다.
+	/// 호출자가 임의로 정한 tick을 넘겨 새 keystream을 만드는 용도로 쓰면 nonce 유일성이 깨져
+	/// 같은 <c>(seed, nonce)</c>로 keystream이 재사용될 수 있다.
+	/// 새 keystream이 필요하면 tick을 <b>반환하는</b> 오버로드(<see cref="Fill(string, Span{byte}, out Int64)"/>)를 쓴다.
+	/// </remarks>
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
 	/// <param name="destination">출력 버퍼 — 생성 당시 길이 이하의 어떤 길이든 동일한 접두(prefix)를 얻는다</param>
@@ -792,6 +870,7 @@ public static class AuditableRandom
 	/// 명시한 seed로 keystream을 <paramref name="destination"/> 전체에 결정론적으로 재생성한다(과거 시드 재현용).
 	/// 전역 상태와 무관하게 동작하므로 Initialize() 없이도 호출할 수 있다.
 	/// </summary>
+	/// <inheritdoc cref="Fill(string, Int64, Span{byte})" path="/remarks"/>
 	/// <param name="seed">생성 당시 사용한 32바이트 seed</param>
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
@@ -801,8 +880,8 @@ public static class AuditableRandom
 	/// <exception cref="ArgumentException">seed 길이가 32바이트가 아닌 경우</exception>
 	public static void Fill(byte[] seed, string userId, Int64 tick, Span<byte> destination)
 	{
-		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ArgumentNullException.ThrowIfNull(seed);
+		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfInvalidSeedLength(seed);
 
 		Span<byte> nonce = stackalloc byte[12];
@@ -854,6 +933,17 @@ public static class AuditableRandom
 	{
 		if (!Volatile.Read(ref _seedRegistered))
 			throw new InvalidOperationException("AuditableRandom.Initialize()를 먼저 호출해야 합니다.");
+	}
+
+	/// <summary>
+	/// tick을 발급하는 경로의 사전 검사. userId null을 tick 발급보다 먼저 거부해,
+	/// 실패할 호출이 프로세스 전역에서 유일한 tick을 소모하지 않게 한다.
+	/// (검증을 <see cref="WriteUserIdHash"/>에만 맡기면 tick 발급 뒤에 던지게 된다.)
+	/// </summary>
+	private static void ThrowIfNotReady(string userId)
+	{
+		ArgumentNullException.ThrowIfNull(userId);
+		ThrowIfNotInitialized();
 	}
 
 	private static void ThrowIfInvalidSeedLength(ReadOnlySpan<byte> seed)
@@ -923,6 +1013,11 @@ public static class AuditableRandom
 	private static void BlockCore(Vector128<UInt32> keyLow, Vector128<UInt32> keyHigh, UInt32 counter,
 		ReadOnlySpan<byte> nonce, Span<byte> destination)
 	{
+		// 아래 셔플은 전부 인덱스가 컴파일 타임 상수이자 범위 내라, JIT이 단일 명령(PSHUFD/PSHUFB)으로 접는다.
+		// Vector128.ShuffleNative로 바꿔도 차이가 없음을 측정으로 확인했다
+		// (Ryzen 9 5950X / .NET 10 / x86-64-v3: 65.57ns vs 65.47ns, 신뢰구간 겹침).
+		// 재측정하려면 Benchmarks의 ShuffleIntrinsicBenchmarks를 돌린다.
+
 		// lane 회전용 셔플 인덱스. result[i] = v[idx[i]].
 		Vector128<UInt32> shuf1 = Vector128.Create(1u, 2u, 3u, 0u); // 왼쪽 1칸
 		Vector128<UInt32> shuf2 = Vector128.Create(2u, 3u, 0u, 1u); // 2칸(자기역원)

@@ -10,7 +10,9 @@
 - **재현성**: 비밀 seed + `userId` + 발급 `tick` → 동일 keystream. 감사 로그로 추첨 결과를 사후 검증.
   외부 감사자가 독립 구현으로 재현하기 위한 전체 명세는
   [docs/AUDIT.md](https://github.com/rossheo/AuditableRandom/blob/main/docs/AUDIT.md) 참조.
-- **암호학적 품질**: RFC 8439 ChaCha20(20 라운드) keystream. 분포 균등성은 카이제곱 검정으로 검증.
+- **암호학적 품질**: RFC 8439 ChaCha20(20 라운드) keystream. 표준 적합성은 §2.3.2·Appendix A.1
+  테스트 벡터와, 스펙에서 직접 옮긴 스칼라 참조 구현과의 차등 비교(counter 경계 + 랜덤 입력)로 검증.
+  분포 균등성은 카이제곱 검정으로 검증.
 - **편향 없는 범위 추출**: Lemire multiply-shift 거부 표본추출로 modulo bias 제거 — 모든 결과값이 동일 확률.
   일반 경로는 곱셈 1회뿐이라 나눗셈 기반 방식보다 빠르다.
 - **SIMD 최적화**: 블록 함수는 `Vector128<uint>` 기반이며, 회전 16/8비트는 바이트 셔플 1연산으로 처리.
@@ -47,11 +49,12 @@ byte[] past = AuditableRandom.GetBlockChaCha20(oldSeed, "user-123", tick);
 | 메서드 | 설명 |
 |---|---|
 | `Initialize(seed[, resumeAfterTick])` | 32바이트 seed 등록(프로세스당 1회). `byte[]`/`ReadOnlySpan<byte>` 모두 지원 |
+| `IsInitialized` | seed 등록 여부(속성). 전역 seed 경로는 등록 후에만 쓸 수 있다 |
 | `NextInt32(...)` / `NextInt64(...)` | 부호 있는 정수 `[0, max)` 또는 `[min, max)` |
-| `NextInt32(...)` / `NextInt64(...)` (전 범위) | 부호 있는 정수 전 범위 `[T.MinValue, T.MaxValue]` |
+| `NextInt32(...)` / `NextInt64(...)` (전 범위) | 부호 있는 정수 전 범위 `[T.MinValue, T.MaxValue]` — **음수를 반환한다**(아래 "`System.Random`에서 이식할 때" 참조) |
 | `NextUInt32(...)` / `NextUInt64(...)` | 부호 없는 정수 `[0, max)` 또는 `[min, max)` |
 | `NextUInt32(...)` / `NextUInt64(...)` (전 범위) | 부호 없는 정수 전 범위 `[0, 2ⁿ−1]` |
-| `NextDouble(...)` / `NextSingle(...)` | `[0, 1)` 부동소수 |
+| `NextDouble(...)` / `NextSingle(...)` | `[0, 1)` 부동소수(각각 53비트 / 24비트 — 해당 타입이 반올림 없이 담을 수 있는 최대 해상도) |
 | `Hits([userId,] numerator, denominator[, out tick])` | 확률 `numerator/denominator`로 명중(당첨) 여부. `NextInt32(denominator) < numerator`로 판정 |
 | `Hits([userId,] probability[, out tick])` | 확률 `probability`(`[0,1]`)로 명중 여부. `NextDouble() < probability`로 판정. 정확한 유리수 확률은 정수 오버로드 권장(`0.3`은 이진 부동소수로 정확히 표현 불가) |
 | `Shuffle([userId,] IList<T> \| Span<T> \| T[])` | Fisher-Yates 셔플(감사 대상 아님) |
@@ -59,7 +62,9 @@ byte[] past = AuditableRandom.GetBlockChaCha20(oldSeed, "user-123", tick);
 | `Fill(...)` | 임의 길이 keystream 생성/재현(64바이트 블록마다 counter+1, RFC 8439 방식) |
 
 정수·부동소수 메서드는 모두 다음 오버로드를 공유한다.
-- `userId` 생략(빈 사용자) / `userId` 지정 — `userId`는 결과를 사용자에 바인딩(xxHash3로 nonce에 묶음).
+- `userId` 생략(빈 사용자) / `userId` 지정 — `userId`는 결과를 사용자에 바인딩한다.
+  xxHash3(userId) 64비트를 쪼개 **상위 32비트는 nonce 뒤쪽 4바이트, 하위 32비트는 ChaCha20 초기 counter**로 쓴다
+  (정확한 레이아웃은 [docs/AUDIT.md](https://github.com/rossheo/AuditableRandom/blob/main/docs/AUDIT.md) §2.2).
 - `out Int64 tick` 생략 / 지정 — 감사 로그 저장용 tick을 받는다.
 
 ```csharp
@@ -70,6 +75,33 @@ AuditableRandom.NextInt32("user-1", 1, 7, out Int64 tick); // [1,7), userId + ti
 AuditableRandom.NextUInt64("user-1", 1000UL);          // [0,1000)
 AuditableRandom.Hits("user-1", 3000, 10000);           // 30.00% 명중 여부(bool)
 ```
+
+### `System.Random`에서 이식할 때
+
+인자 없는 전 범위 오버로드는 **`System.Random`과 반환 범위가 다르다.**
+
+| `System.Random` | 대응하는 `AuditableRandom` | 차이 |
+|---|---|---|
+| `Next()` → `[0, Int32.MaxValue)` | `NextInt32()` → `[Int32.MinValue, Int32.MaxValue]` | **음수를 반환한다** |
+| `NextInt64()` → `[0, Int64.MaxValue)` | `NextInt64()` → `[Int64.MinValue, Int64.MaxValue]` | **음수를 반환한다** |
+
+`NextInt64()`는 **이름과 시그니처가 완전히 같아 컴파일 오류 없이 동작만 달라진다.**
+`Next()`는 이름이 달라 컴파일러가 한 번 걸러주지만, `Next` → `NextInt32`로 기계적으로 치환하면
+마찬가지로 조용히 음수가 섞인다.
+
+음이 아닌 값이 필요하면 상한을 명시한다.
+
+```csharp
+random.Next();                              // [0, Int32.MaxValue)
+AuditableRandom.NextInt32(Int32.MaxValue);  // 동일한 범위
+AuditableRandom.NextInt32();                // ✗ [Int32.MinValue, Int32.MaxValue] — 음수 포함
+
+random.NextInt64();                         // [0, Int64.MaxValue)
+AuditableRandom.NextInt64(Int64.MaxValue);  // 동일한 범위
+AuditableRandom.NextInt64();                // ✗ 이름이 같지만 음수를 반환한다
+```
+
+`NextDouble` / `NextSingle` / `Shuffle` 및 상한·범위를 명시하는 오버로드는 `System.Random`과 시맨틱이 같다.
 
 ### 재시작 간 nonce 유일성 보장
 
@@ -87,8 +119,10 @@ AuditableRandom.Initialize(seed, resumeAfterTick: lastIssuedTick);
 
 ### 주의
 
-- **리틀엔디안 의존**: 성능을 위해 키/논스 적재와 출력 기록을 LE로 처리한다(.NET 실행 환경은 사실상 전부 LE).
-  빅엔디안으로 이식하면 출력이 달라져 재현이 깨진다.
+- **리틀엔디안 전용**: 성능을 위해 ① 키·논스 적재, ② 블록 출력 기록, ③ `userId`의 UTF-16 바이트 해싱을
+  모두 LE 메모리 표현에 의존해 처리한다(.NET 실행 환경은 사실상 전부 LE).
+  빅엔디안에서는 조용히 다른 keystream이 나와 재현이 깨지므로, 타입 초기화 시점에
+  `PlatformNotSupportedException`을 던져 명시적으로 실패한다.
 - **Shuffle은 감사 대상이 아니다**(틱을 저장하지 않음). 결과 재현이 필요 없는 셔플 전용이다.
 
 ### 보안
@@ -217,4 +251,14 @@ dotnet build -c Release
 
 ```
 dotnet run --project Benchmarks -c Release
+```
+
+`System.Random`·`RandomNumberGenerator`와 대비한 주요 API의 처리량을 측정한다.
+
+부가 벤치마크는 `--filter`로 고른다. `ShuffleIntrinsicBenchmarks`는 ChaCha20 블록 함수의 셔플을
+`Vector128.Shuffle`로 할 때와 `ShuffleNative`로 할 때를 비교한다(x86-64에서는 JIT이 이미 단일 명령으로
+접어 차이가 없음을 확인했다. ARM64는 코드 생성이 달라 재측정할 가치가 있다).
+
+```
+dotnet run --project Benchmarks -c Release -- --filter *ShuffleIntrinsic*
 ```
