@@ -19,10 +19,18 @@ namespace Witness;
 /// <item><description><c>out Int64 tick</c> 생략 시 tick을 버리고, 지정 시 감사 로그 저장용 tick을 받는다.</description></item>
 /// <item><description>정수 범위는 <c>[0, maxExclusive)</c> 또는 <c>[minInclusive, maxExclusive)</c>이며 모듈로 편향이 없다.</description></item>
 /// <item><description>잘못된 범위(max ≤ 0, min ≥ max 등)는 <see cref="ArgumentOutOfRangeException"/>을 던진다.</description></item>
-/// <item><description>tick은 프로세스 시작 시각(UTC)을 기준으로 한 <see cref="DateTime.Ticks"/>(100ns) 단위의
-/// 단조 증가 값이라, 감사 로그의 tick으로 추출이 일어난 시각을 근사 역산할 수 있다.</description></item>
+/// <item><description>tick은 프로세스 전역에서 유일하며, 프로세스 시작 시각(UTC)을 기준으로 한
+/// <see cref="DateTime.Ticks"/>(100ns) 단위 값이라 감사 로그의 tick으로 추출 시각을 <b>대략</b>
+/// 역산할 수 있다. 정밀한 시각원으로 쓰지 말 것 — 역산값은 실제 추출 시각보다 최대 6.4µs
+/// 이르거나(하위 6비트가 슬롯 번호라 절삭된다), 추출이 몰리면 <b>상한 없이 늦을</b> 수 있다.
+/// 슬롯 카운터가 벽시계보다 앞서 달릴 때 tick이 그 카운터를 따라가기 때문이다.</description></item>
+/// <item><description>tick은 <b>같은 스레드 안에서만</b> 발급 순서대로 증가한다. 스레드가 다르면 tick의
+/// 대소로 발급 순서를 판단할 수 없다(추출이 몰리면 슬롯 카운터가 벽시계보다 앞서 달리고, 얼마나
+/// 앞서는지는 슬롯마다 다르다). 감사 재현은 tick 값 자체만 쓰므로 영향이 없고,
+/// <c>resumeAfterTick</c>도 최댓값만 필요해 영향이 없다.</description></item>
 /// </list>
-/// 정적 메서드는 스레드 안전하다(tick 발급은 원자적).
+/// 정적 메서드는 스레드 안전하다. tick 발급은 원자적이며, 전역 카운터 하나가 아니라 64개 슬롯
+/// 카운터로 분할되어 있어 스레드 수가 늘어도 경합이 커지지 않는다.
 /// </remarks>
 // stackalloc 버퍼(블록 64B, nonce 12B)는 읽기 전에 항상 전부 덮어쓰므로 zero-init을 생략한다.
 [SkipLocalsInit]
@@ -31,7 +39,8 @@ public static class AuditableRandom
 	private const Int32 KeySize = 32;
 	private const Int32 BlockSize = 64;
 
-	// tick의 기본 베이스로 프로세스 시작 시각(UTC)을 쓰고, 이후 증분은 고해상도 타임스탬프로 단조 증가시킨다.
+	// tick의 기본 베이스로 프로세스 시작 시각(UTC)을 쓰고, 이후 증분은 고해상도 타임스탬프로 만든다.
+	// 실제 증가는 슬롯 카운터 단위로 일어난다(GetUniqueExecutionTicks 참고).
 	// 단, system clock은 뒤로 갈 수 있어 재시작 간 tick 구간 분리는 보장되지 않는다.
 	// 같은 seed를 재사용할 때의 재시작 간 유일성은 Initialize(seed, resumeAfterTick)로 보강해야 한다.
 	private static readonly Int64 _tickBase = DateTime.UtcNow.Ticks;
@@ -43,8 +52,34 @@ public static class AuditableRandom
 	private static readonly bool _tickScaleIsIdentity = Stopwatch.Frequency == 10_000_000L;
 	// 빈 userId는 매번 계산하지 않도록 해시를 사전 계산해 둔다.
 	private static readonly UInt64 _emptyUserIdHash = XxHash3.HashToUInt64(ReadOnlySpan<byte>.Empty);
-	private static Int64 _lastTick = 0;
 	private static Int32 _initialized;
+
+	// tick 하위 SlotBits 비트는 발급 슬롯 번호로 예약한다. 슬롯마다 독립된 카운터를 두어
+	// 스레드들이 하나의 전역 카운터를 두고 경합하지 않게 하는 것이 목적이다.
+	// 저장 불변식: 슬롯 i의 카운터 값은 항상 (값 & SlotMask) == i를 만족한다.
+	// 이 불변식 덕분에 서로 다른 슬롯이 낸 tick은 하위 비트부터 다르므로 절대 충돌하지 않고,
+	// 같은 슬롯 안에서는 카운터가 단조 증가하므로 역시 충돌하지 않는다.
+	// 대가는 시각 해상도다 — tick의 시각부가 SlotCount×100ns 단위로 절삭된다.
+	// (역산 시각이 실제보다 늦어지는 쪽은 이 절삭이 아니라 카운터가 벽시계를 앞지르는 데서 온다.
+	//  그쪽은 상한이 없으며, 슬롯 분할 이전의 전역 카운터 구조에도 있던 성질이다.)
+	// 슬롯 수보다 많은 스레드가 동시에 돌면(스레드풀 스레드는 ID가 재활용된다) 일부 스레드가 슬롯을
+	// 공유해 그 카운터에서 직렬화된다. 64슬롯이면 32스레드까지는 거의 선형으로 확장되므로
+	// 설계상 감수하는 비용이지 결함이 아니다.
+	private const Int32 SlotBits = 6;
+	private const Int32 SlotCount = 1 << SlotBits;          // 64슬롯
+	private const Int32 SlotMask = SlotCount - 1;
+	// 64바이트 캐시라인 하나에 카운터 하나만 놓아, 이웃 슬롯끼리의 false sharing을 막는다.
+	private const Int32 CellStride = 64 / sizeof(Int64);
+
+	private static readonly Int64[] _tickCells = CreateTickCells();
+
+	private static Int64[] CreateTickCells()
+	{
+		Int64[] cells = new Int64[SlotCount * CellStride];
+		for (Int32 i = 0; i < SlotCount; i++)
+			cells[i * CellStride] = i;   // 저장 불변식의 초기값
+		return cells;
+	}
 	// 전역 seed의 키 워드(s4..s11)를 미리 Vector128로 변환해 둔다(매 블록의 LE 읽기 제거).
 	// 키 재료는 이 두 벡터에만 보관한다(평문 seed 배열을 별도로 잔존시키지 않음).
 	private static Vector128<UInt32> _keyVecLow;
@@ -105,10 +140,13 @@ public static class AuditableRandom
 	/// </summary>
 	/// <param name="seed">32바이트 seed</param>
 	/// <param name="resumeAfterTick">
-	/// 이전 실행에서 발급한 마지막 tick. 이후 발급되는 모든 tick이 이 값을 반드시 초과하도록 보장해,
+	/// 이전 실행에서 발급한 tick의 <b>최댓값</b>. 이후 발급되는 모든 tick이 이 값을 반드시 초과하도록 보장해,
 	/// 같은 seed를 재사용하는 재시작 간에 (seed, nonce) 재사용을 방지한다.
 	/// 효과를 보려면 호출자가 발급된 tick의 최댓값(Next/GetBlock의 out tick)을 내구성 있게 저장했다가
-	/// 다음 시작 시 그 값을 넘겨야 한다. 0이면 system clock 기준만 사용하며 재시작 간 유일성은 보장되지 않는다.
+	/// 다음 시작 시 그 값을 넘겨야 한다. 멀티스레드로 추출한다면 마지막에 관측한 tick이 아니라
+	/// 최댓값을 기록해야 한다 — tick의 대소는 같은 스레드 안에서만 발급 순서와 일치하므로
+	/// 나중에 발급된 tick이 더 작을 수 있다.
+	/// 0이면 system clock 기준만 사용하며 재시작 간 유일성은 보장되지 않는다.
 	/// </param>
 	/// <exception cref="ArgumentException">seed 길이가 32바이트가 아닌 경우</exception>
 	/// <exception cref="ArgumentOutOfRangeException">resumeAfterTick이 음수인 경우</exception>
@@ -121,9 +159,16 @@ public static class AuditableRandom
 		if (Interlocked.CompareExchange(ref _initialized, 1, 0) != 0)
 			throw new InvalidOperationException("AuditableRandom은 이미 초기화되었습니다.");
 
-		// 이후 발급되는 tick이 resumeAfterTick을 반드시 초과하도록 바닥값을 끌어올린다.
-		// 플래그 공개보다 먼저 수행해, 초기화 완료를 본 Next가 항상 끌어올려진 tick을 보도록 한다.
-		InterlockedMax(ref _lastTick, resumeAfterTick);
+		// 이후 발급되는 tick이 resumeAfterTick을 반드시 초과하도록 모든 슬롯의 바닥값을 끌어올린다.
+		// 슬롯 i의 바닥은 (resumeAfterTick & ~SlotMask) | i — 저장 불변식을 지키면서 resumeAfterTick보다
+		// 최대 SlotMask만큼만 작다. 다음 발급은 최소 바닥+SlotCount이므로 반드시 resumeAfterTick을 넘는다.
+		// resumeAfterTick이 0이면 계산된 바닥이 CreateTickCells의 초기값 i와 같아 아무것도 끌어올리지
+		// 않는다(Initialize(seed) 경로). 이 경우 바닥은 애초에 필요 없으므로 무해하다.
+		// 64번의 쓰기를 모두 플래그 공개보다 먼저 수행한다. 발급 경로(GetUniqueExecutionTicks)는
+		// ThrowIfNotReady가 _seedRegistered를 acquire로 읽은 뒤에만 도달하므로, 초기화 완료를 본
+		// 스레드는 64개 카운터가 모두 끌어올려진 상태를 본다.
+		for (Int32 i = 0; i < SlotCount; i++)
+			InterlockedMax(ref _tickCells[i * CellStride], (resumeAfterTick & ~(Int64)SlotMask) | (UInt32)i);
 
 		// seed에서 키 벡터만 뽑아 보관한다. 호출자가 이후 원본 버퍼를 변경해도 RNG에 영향이 없다.
 		// 키 워드 벡터를 플래그 공개 전에 채워, 플래그를 본 스레드가 항상 키 벡터도 보도록 한다.
@@ -925,8 +970,9 @@ public static class AuditableRandom
 
 	/// <summary>
 	/// 전역 seed 미등록이면 던진다. tick을 발급하는 경로는 발급 전에 이 검사를 통과해야 한다:
-	/// 플래그의 acquire 읽기가 성공하면 Initialize의 resume 바닥값 적용(InterlockedMax)이
-	/// 그보다 먼저 완료된 것이므로, 이후 발급되는 tick이 반드시 resumeAfterTick을 초과한다.
+	/// 플래그의 acquire 읽기가 성공하면 Initialize가 모든 슬롯 카운터에 resume 바닥값을 적용하는
+	/// 루프(InterlockedMax × SlotCount)가 그보다 먼저 완료된 것이므로, 어느 슬롯에서 발급되든
+	/// 이후 tick이 반드시 resumeAfterTick을 초과한다.
 	/// (검사 없이 tick을 먼저 발급하면 Initialize와 경합 시 바닥값 미적용 tick이 나올 수 있다.)
 	/// </summary>
 	private static void ThrowIfNotInitialized()
@@ -1102,17 +1148,35 @@ public static class AuditableRandom
 
 	private static Int64 GetUniqueExecutionTicks()
 	{
+		// 슬롯은 관리 스레드 ID로 고른다. 스레드가 살아 있는 동안 슬롯이 바뀌지 않으므로
+		// 한 스레드가 발급받는 tick은 발급 순서대로 증가한다.
+		// 프로세서 ID로 고르면 캐시 지역성은 더 좋지만, 스레드가 코어를 옮길 때 슬롯이 바뀌어
+		// 방금 발급한 값보다 작은 tick이 나올 수 있다. 유일성은 유지되나 그 순서 보장을 잃는데,
+		// 스레드 ID로도 32스레드까지 거의 선형으로 확장되므로 순서 보장을 택했다.
+		Int32 slot = Environment.CurrentManagedThreadId & SlotMask;
+		ref Int64 cell = ref _tickCells[slot * CellStride];
+
+		// 경과 타임스탬프를 100ns 단위로 환산해 _tickBase(UtcNow.Ticks, 100ns 단위)에 더하고,
+		// 하위 SlotBits를 슬롯 번호로 덮어 저장 불변식을 맞춘다.
+		// 해상도가 10MHz면 환산이 항등이라 부동소수 곱을 생략한다.
+		// 이 읽기는 CAS 루프 밖에 둔다. 안에 두면 재시도마다 타임스탬프를 다시 읽어, 경합이 심할수록
+		// 재시도가 늘고 재시도가 늘수록 타임스탬프 읽기가 늘어나는 되먹임이 생긴다.
+		// 재시도가 잦은 구간은 카운터가 벽시계보다 앞서 달리는 구간이라 어차피 captured + SlotCount가
+		// 선택되므로, 갱신된 시각은 쓰이지도 않는다.
+		Int64 elapsed = Stopwatch.GetTimestamp() - _startTimestamp;
+		Int64 elapsed100ns = _tickScaleIsIdentity ? elapsed : (Int64)(elapsed * _tickScale);
+		Int64 timeSlotted = ((_tickBase + elapsed100ns) & ~(Int64)SlotMask) | (UInt32)slot;
+
 		Int64 captured, next;
 		do
 		{
-			captured = Interlocked.Read(ref _lastTick);
-			// 경과 타임스탬프를 100ns 단위로 환산해 _tickBase(UtcNow.Ticks, 100ns 단위)에 더한다.
-			// 해상도가 10MHz면 환산이 항등이라 부동소수 곱을 생략한다.
-			Int64 elapsed = Stopwatch.GetTimestamp() - _startTimestamp;
-			Int64 elapsed100ns = _tickScaleIsIdentity ? elapsed : (Int64)(elapsed * _tickScale);
-			next = Math.Max(_tickBase + elapsed100ns, captured + 1);
+			captured = Interlocked.Read(ref cell);
+			// 두 분기 모두 하위 SlotBits가 슬롯 번호로 유지된다(timeSlotted는 구성이 그렇고,
+			// captured + SlotCount는 하위 비트를 건드리지 않는다). next는 항상 captured보다 크므로
+			// CAS에 성공한 스레드만 그 값을 가져가고 슬롯 카운터는 단조 증가한다.
+			next = Math.Max(timeSlotted, captured + SlotCount);
 		}
-		while (Interlocked.CompareExchange(ref _lastTick, next, captured) != captured);
+		while (Interlocked.CompareExchange(ref cell, next, captured) != captured);
 
 		return next;
 	}

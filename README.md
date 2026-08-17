@@ -16,9 +16,15 @@
 - **편향 없는 범위 추출**: Lemire multiply-shift 거부 표본추출로 modulo bias 제거 — 모든 결과값이 동일 확률.
   일반 경로는 곱셈 1회뿐이라 나눗셈 기반 방식보다 빠르다.
 - **SIMD 최적화**: 블록 함수는 `Vector128<uint>` 기반이며, 회전 16/8비트는 바이트 셔플 1연산으로 처리.
-- **스레드 안전**: `tick` 발급은 `Interlocked` CAS로 원자적. 정적 메서드는 동시 호출에 안전하다.
-- **tick = 근사 타임스탬프**: tick은 프로세스 시작 시각(UTC) 기준 `DateTime.Ticks`(100ns) 단위의
-  단조 증가 값이라, 감사 로그의 tick으로 추출 시각을 근사 역산할 수 있다.
+- **스레드 안전 + 확장성**: 정적 메서드는 동시 호출에 안전하다. `tick` 발급은 원자적이면서,
+  전역 카운터 하나가 아니라 64개 슬롯 카운터로 분할되어 있어 슬롯 수까지는 거의 선형으로 확장된다.
+  동시 실행 스레드가 64개를 넘으면 일부가 슬롯을 공유해 그 카운터에서 직렬화된다.
+- **tick ≈ 대략적 타임스탬프**: tick은 프로세스 시작 시각(UTC) 기준 `DateTime.Ticks`(100ns) 단위 값이라
+  추출 시각을 대략 역산할 수 있다. 다만 정밀한 시각원은 아니다 — 하위 6비트가 슬롯 번호라 실제보다
+  최대 6.4µs 이르고, 추출이 몰리면 슬롯 카운터가 벽시계를 앞질러 실제보다 상한 없이 늦어진다.
+- **tick 순서**: tick은 프로세스 전역에서 **유일**하지만, 대소가 발급 순서와 일치하는 것은
+  **같은 스레드 안에서만**이다. 스레드가 다르면 tick만으로 어느 추출이 먼저였는지 판단할 수 없다.
+  재현과 `resumeAfterTick`은 tick 값 자체와 최댓값만 쓰므로 영향이 없다.
 
 ### 빠른 시작
 
@@ -110,12 +116,15 @@ AuditableRandom.NextInt64();                // ✗ 이름이 같지만 음수를
 발급한 최대 `tick`을 내구성 있게 저장했다가 다음 시작 시 넘기면, 이후 모든 tick이 그 값을 초과하도록 보장된다.
 
 ```csharp
-// 직전 실행에서 저장한 마지막 tick을 넘겨 재시작 간 nonce 겹침을 막는다.
-AuditableRandom.Initialize(seed, resumeAfterTick: lastIssuedTick);
+// 직전 실행에서 저장한 최대 tick을 넘겨 재시작 간 nonce 겹침을 막는다.
+AuditableRandom.Initialize(seed, resumeAfterTick: maxIssuedTick);
 ```
 
 > 효과를 보려면 **호출자(앱)** 가 발급 tick의 최댓값을 영속화했다가 재시작 시 넘겨줘야 한다.
 > 라이브러리는 메커니즘만 제공한다. `0`이면 시간 기준만 사용한다.
+>
+> 멀티스레드로 추출한다면 **가장 마지막에 관측한 tick이 아니라 최댓값**을 기록해야 한다.
+> tick의 대소는 같은 스레드 안에서만 발급 순서와 일치하므로, 나중에 발급된 tick이 더 작을 수 있다.
 
 ### 주의
 
@@ -123,7 +132,8 @@ AuditableRandom.Initialize(seed, resumeAfterTick: lastIssuedTick);
   모두 LE 메모리 표현에 의존해 처리한다(.NET 실행 환경은 사실상 전부 LE).
   빅엔디안에서는 조용히 다른 keystream이 나와 재현이 깨지므로, 타입 초기화 시점에
   `PlatformNotSupportedException`을 던져 명시적으로 실패한다.
-- **Shuffle은 감사 대상이 아니다**(틱을 저장하지 않음). 결과 재현이 필요 없는 셔플 전용이다.
+- **Shuffle은 감사 대상이 아니다**: 내부적으로 tick을 발급해 쓰지만 반환하지 않으므로, 호출자가
+  기록해 둘 수 없고 따라서 사후 재현도 할 수 없다. 결과 재현이 필요 없는 셔플 전용이다.
 
 ### 보안
 
@@ -255,10 +265,21 @@ dotnet run --project Benchmarks -c Release
 
 `System.Random`·`RandomNumberGenerator`와 대비한 주요 API의 처리량을 측정한다.
 
-부가 벤치마크는 `--filter`로 고른다. `ShuffleIntrinsicBenchmarks`는 ChaCha20 블록 함수의 셔플을
-`Vector128.Shuffle`로 할 때와 `ShuffleNative`로 할 때를 비교한다(x86-64에서는 JIT이 이미 단일 명령으로
-접어 차이가 없음을 확인했다. ARM64는 코드 생성이 달라 재측정할 가치가 있다).
+부가 벤치마크는 `--filter`로 고른다.
+
+`ShuffleIntrinsicBenchmarks`는 ChaCha20 블록 함수의 셔플을 `Vector128.Shuffle`로 할 때와
+`ShuffleNative`로 할 때를 비교한다(x86-64에서는 JIT이 이미 단일 명령으로 접어 차이가 없음을
+확인했다. ARM64는 코드 생성이 달라 재측정할 가치가 있다).
 
 ```
 dotnet run --project Benchmarks -c Release -- --filter *ShuffleIntrinsic*
+```
+
+`TickContentionBenchmarks`는 tick 발급의 멀티스레드 경합을 1~32스레드에서 측정한다. 총 연산 수를
+스레드 수와 무관하게 고정해 리포트의 Mean이 곧 연산 1회당 ns가 되므로, 스레드가 늘 때 이 값이
+줄어드는지(확장) 커지는지(경합)를 바로 읽을 수 있다. 현재 구현(슬롯 분할)과 함께 그 이전 단계였던
+전역 CAS 카운터 변형들을 기준선으로 남겨 두어, 각 단계가 얼마를 벌었는지 한 표에서 비교된다.
+
+```
+dotnet run --project Benchmarks -c Release -- --filter *TickContention*
 ```

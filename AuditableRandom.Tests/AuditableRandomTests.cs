@@ -757,6 +757,70 @@ public class InitializeTests
 		Assert.False(AuditableRandom.Hits("hit-dbl-bound", -0.0, out Int64 negZeroTick));
 		Assert.True(negZeroTick > resume);
 
+		// 동시 발급 tick의 유일성. tick은 nonce 상위 8바이트라 두 추출이 같은 tick을 받으면
+		// 같은 (seed, nonce)로 keystream이 재사용된다 — 이 라이브러리에서 가장 무거운 계약이다.
+		// GetUniqueExecutionTicks를 손댈 때 조용히 깨질 수 있는 지점이라 명시적으로 고정한다.
+		//
+		// 웨이브를 나눠 도는 이유: tick 발급은 64개 슬롯의 카운터로 분할되어 있고 슬롯은 스레드 ID로
+		// 고른다. 앞 웨이브의 스레드가 죽은 뒤 뒤 웨이브의 스레드가 같은 슬롯을 물려받는데,
+		// 카운터가 슬롯이 아니라 스레드에 매여 있으면 물려받은 스레드가 0에서 다시 세면서
+		// 앞 웨이브가 이미 발급한 tick을 다시 내놓는다. 웨이브 하나만 돌려서는 그 버그를 볼 수 없다.
+		// 스레드를 슬롯 수보다 많이 만들어(96 > 64) 비둘기집 원리로 슬롯 재사용을 보장하고,
+		// 실제로 재사용이 일어났는지도 확인한다.
+		{
+			const Int32 Waves = 12;
+			const Int32 Threads = 8;
+			const Int32 DrawsPerThread = 1_000;
+			const Int32 SlotCount = 64;   // AuditableRandom의 슬롯 수와 같아야 이 테스트가 의미를 가진다.
+			HashSet<Int64> seen = new(Waves * Threads * DrawsPerThread);
+			HashSet<Int32> usedSlots = new(SlotCount);
+			Int32 reusedSlots = 0;
+
+			for (Int32 wave = 0; wave < Waves; wave++)
+			{
+				Int64[][] perThread = new Int64[Threads][];
+				Int32[] slots = new Int32[Threads];
+				Thread[] workers = new Thread[Threads];
+				for (Int32 t = 0; t < Threads; t++)
+				{
+					Int32 index = t;
+					perThread[index] = new Int64[DrawsPerThread];
+					workers[index] = new Thread(() =>
+					{
+						slots[index] = Environment.CurrentManagedThreadId & (SlotCount - 1);
+						for (Int32 k = 0; k < DrawsPerThread; k++)
+							AuditableRandom.NextInt32("concurrent-user", 1000, out perThread[index][k]);
+					});
+				}
+				foreach (Thread w in workers)
+					w.Start();
+				foreach (Thread w in workers)
+					w.Join();
+
+				foreach (Int32 slot in slots)
+				{
+					if (!usedSlots.Add(slot))
+						reusedSlots++;
+				}
+
+				foreach (Int64[] ticks in perThread)
+				{
+					// 한 스레드 안에서는 발급 순서대로 증가해야 한다(스레드 간에는 보장하지 않는다).
+					for (Int32 k = 1; k < ticks.Length; k++)
+						Assert.True(ticks[k] > ticks[k - 1], $"같은 스레드의 tick이 증가하지 않는다: {ticks[k - 1]} → {ticks[k]}");
+
+					foreach (Int64 issued in ticks)
+					{
+						Assert.True(issued > resume);
+						Assert.True(seen.Add(issued), $"tick {issued}이 중복 발급되었다 — nonce 재사용");
+					}
+				}
+			}
+
+			// 슬롯 재사용이 실제로 일어나지 않았다면 이 테스트는 의도한 버그를 볼 수 없는 상태다.
+			Assert.True(reusedSlots > 0, $"슬롯 재사용이 한 번도 일어나지 않았다 — 스레드 {Waves * Threads}개, 슬롯 {SlotCount}개");
+		}
+
 		// null userId는 ArgumentNullException(초기화 후 전역 경로의 WriteUserIdHash에서 검증).
 		Assert.Throws<ArgumentNullException>(() => AuditableRandom.NextInt32(null!, 10));
 

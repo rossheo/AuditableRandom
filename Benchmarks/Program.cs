@@ -10,5 +10,5 @@ if (args.Length == 0)
 }
 
 BenchmarkSwitcher
-	.FromTypes([typeof(AuditableRandomBenchmarks), typeof(ShuffleIntrinsicBenchmarks)])
+	.FromTypes([typeof(AuditableRandomBenchmarks), typeof(ShuffleIntrinsicBenchmarks), typeof(TickContentionBenchmarks)])
 	.Run(args);
