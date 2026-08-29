@@ -8,6 +8,7 @@
 
 ### 특징
 - **재현성**: 비밀 seed + `userId` + 발급 `tick` → 동일 keystream. 감사 로그로 추첨 결과를 사후 검증.
+  셔플을 포함해 tick을 발급하는 **모든 추출 경로**가 재현 가능하며, 각 경로에 `out tick` 오버로드가 있다.
   외부 감사자가 독립 구현으로 재현하기 위한 전체 명세는
   [docs/AUDIT.md](https://github.com/rossheo/AuditableRandom/blob/main/docs/AUDIT.md) 참조.
 - **암호학적 품질**: RFC 8439 ChaCha20(20 라운드) keystream. 표준 적합성은 §2.3.2·Appendix A.1
@@ -19,9 +20,10 @@
 - **스레드 안전 + 확장성**: 정적 메서드는 동시 호출에 안전하다. `tick` 발급은 원자적이면서,
   전역 카운터 하나가 아니라 64개 슬롯 카운터로 분할되어 있어 슬롯 수까지는 거의 선형으로 확장된다.
   동시 실행 스레드가 64개를 넘으면 일부가 슬롯을 공유해 그 카운터에서 직렬화된다.
-- **tick ≈ 대략적 타임스탬프**: tick은 프로세스 시작 시각(UTC) 기준 `DateTime.Ticks`(100ns) 단위 값이라
-  추출 시각을 대략 역산할 수 있다. 다만 정밀한 시각원은 아니다 — 하위 6비트가 슬롯 번호라 실제보다
-  최대 6.4µs 이르고, 추출이 몰리면 슬롯 카운터가 벽시계를 앞질러 실제보다 상한 없이 늦어진다.
+- **tick ≈ 대략적 타임스탬프**: tick은 **시각 기준값**(프로세스 시작 시각(UTC) + 경과분, `DateTime.Ticks`
+  100ns 단위)과 발급마다 무조건 오르는 **슬롯 카운터** 중 큰 쪽이다. 그래서 추출 시각을 대략 역산할 수
+  있지만 정밀한 시각원은 아니다 — 하위 6비트가 슬롯 번호라 실제보다 최대 6.4µs 이르고, 추출이 몰리면
+  슬롯 카운터가 시각 기준값을 앞질러 실제보다 상한 없이 늦어진다.
 - **tick 순서**: tick은 프로세스 전역에서 **유일**하지만, 대소가 발급 순서와 일치하는 것은
   **같은 스레드 안에서만**이다. 스레드가 다르면 tick만으로 어느 추출이 먼저였는지 판단할 수 없다.
   재현과 `resumeAfterTick`은 tick 값 자체와 최댓값만 쓰므로 영향이 없다.
@@ -63,11 +65,14 @@ byte[] past = AuditableRandom.GetBlockChaCha20(oldSeed, "user-123", tick);
 | `NextDouble(...)` / `NextSingle(...)` | `[0, 1)` 부동소수(각각 53비트 / 24비트 — 해당 타입이 반올림 없이 담을 수 있는 최대 해상도) |
 | `Hits([userId,] numerator, denominator[, out tick])` | 확률 `numerator/denominator`로 명중(당첨) 여부. `NextInt32(denominator) < numerator`로 판정 |
 | `Hits([userId,] probability[, out tick])` | 확률 `probability`(`[0,1]`)로 명중 여부. `NextDouble() < probability`로 판정. 정확한 유리수 확률은 정수 오버로드 권장(`0.3`은 이진 부동소수로 정확히 표현 불가) |
-| `Shuffle([userId,] IList<T> \| Span<T> \| T[])` | Fisher-Yates 셔플(감사 대상 아님) |
+| `Shuffle([userId,] collection[, out tick])` | Fisher-Yates 셔플. 원소 수와 무관하게 tick을 정확히 하나 소비한다 |
+| `Shuffle([seed,] userId, tick, collection)` | 저장된 tick으로 순열 재현(seed 생략 시 등록된 seed 사용) |
 | `GetBlockChaCha20(...)` | 64바이트 keystream 블록 생성/재현 |
 | `Fill(...)` | 임의 길이 keystream 생성/재현(64바이트 블록마다 counter+1, RFC 8439 방식) |
 
-정수·부동소수 메서드는 모두 다음 오버로드를 공유한다.
+`collection`은 `IList<T>` / `Span<T>` / `T[]`를 받는다(제자리 셔플).
+
+정수·부동소수 메서드와 `Shuffle`은 모두 다음 오버로드를 공유한다.
 - `userId` 생략(빈 사용자) / `userId` 지정 — `userId`는 결과를 사용자에 바인딩한다.
   xxHash3(userId) 64비트를 쪼개 **상위 32비트는 nonce 뒤쪽 4바이트, 하위 32비트는 ChaCha20 초기 counter**로 쓴다
   (정확한 레이아웃은 [docs/AUDIT.md](https://github.com/rossheo/AuditableRandom/blob/main/docs/AUDIT.md) §2.2).
@@ -80,6 +85,12 @@ AuditableRandom.NextInt32(1, 7);                       // [1,7), 빈 userId
 AuditableRandom.NextInt32("user-1", 1, 7, out Int64 tick); // [1,7), userId + tick
 AuditableRandom.NextUInt64("user-1", 1000UL);          // [0,1000)
 AuditableRandom.Hits("user-1", 3000, 10000);           // 30.00% 명중 여부(bool)
+
+// 셔플: tick 하나를 소비하며, 그 tick으로 순열을 그대로 재현한다.
+List<Int32> items = Enumerable.Range(0, 100).ToList();
+AuditableRandom.Shuffle("user-1", items, out Int64 shuffleTick);   // 생성 — shuffleTick을 저장
+List<Int32> audit = Enumerable.Range(0, 100).ToList();             // 생성 당시와 같은 시작 순서
+AuditableRandom.Shuffle("user-1", shuffleTick, audit);             // 재현 — items와 동일한 순열
 ```
 
 ### `System.Random`에서 이식할 때
@@ -125,6 +136,15 @@ AuditableRandom.Initialize(seed, resumeAfterTick: maxIssuedTick);
 >
 > 멀티스레드로 추출한다면 **가장 마지막에 관측한 tick이 아니라 최댓값**을 기록해야 한다.
 > tick의 대소는 같은 스레드 안에서만 발급 순서와 일치하므로, 나중에 발급된 tick이 더 작을 수 있다.
+>
+> 최댓값에는 **tick을 발급하는 모든 경로**를 포함해야 한다 — `Next*` / `GetBlockChaCha20` / `Fill`뿐 아니라
+> `Shuffle`도 호출마다 tick을 하나 소비한다. 이들 모두 `out tick` 오버로드가 있으므로,
+> 그 오버로드만 쓰면 발급된 tick을 빠짐없이 관측할 수 있다.
+>
+> `resumeAfterTick`은 음수이거나 `DateTime.MaxValue.Ticks`를 넘으면 `ArgumentOutOfRangeException`으로
+> 거부된다. 정상 발급 tick은 프로세스 시작 시각에서 출발해 발급 1회당 64씩만 오르므로 그 상한에
+> 닿지 않는다 — 초과 값은 손상된 기록으로 본다(검사가 없으면 슬롯 카운터가 오버플로해 보장이
+> 조용히 무효화된다).
 
 ### 주의
 
@@ -132,8 +152,11 @@ AuditableRandom.Initialize(seed, resumeAfterTick: maxIssuedTick);
   모두 LE 메모리 표현에 의존해 처리한다(.NET 실행 환경은 사실상 전부 LE).
   빅엔디안에서는 조용히 다른 keystream이 나와 재현이 깨지므로, 타입 초기화 시점에
   `PlatformNotSupportedException`을 던져 명시적으로 실패한다.
-- **Shuffle은 감사 대상이 아니다**: 내부적으로 tick을 발급해 쓰지만 반환하지 않으므로, 호출자가
-  기록해 둘 수 없고 따라서 사후 재현도 할 수 없다. 결과 재현이 필요 없는 셔플 전용이다.
+- **Shuffle 재현은 시작 순서에 의존한다**: 셔플은 `(seed, userId, tick, 원소 수)`로 순열을 재현하지만
+  (`Shuffle(userId, tick, collection)` 또는 과거 seed용 `Shuffle(seed, userId, tick, collection)`),
+  Fisher-Yates는 **시작 배열에 순열을 적용**하는 것이라 원소를 생성 당시와 같은 순서로 넣어야 한다.
+  재현 규격은 [docs/AUDIT.md](https://github.com/rossheo/AuditableRandom/blob/main/docs/AUDIT.md) §4 참조.
+  원소가 1개 이하면 스왑이 없어 tick을 발급하지 않고 `0`을 돌려준다(발급된 tick은 항상 양수다).
 
 ### 보안
 

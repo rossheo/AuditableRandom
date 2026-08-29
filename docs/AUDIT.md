@@ -12,14 +12,16 @@
 | `tick` | 추출 시 `out Int64 tick`으로 받은 값. 추출마다 프로세스 전역에서 고유하다. |
 | 추출 종류와 인자 | 어떤 메서드를 어떤 범위로 호출했는지 (예: `NextInt32(userId, 1000)`). 값 유도에 필요하다. |
 | (Fill만) 길이 | `Fill`로 생성한 keystream의 바이트 길이. |
+| (Shuffle만) 원소 수 | 셔플한 컬렉션의 원소 수 `n`. 순열 재현에 필요하다. |
 
 > tick은 프로세스 시작 시각(UTC)의 `DateTime.Ticks`(100ns 단위)를 기준으로 한 값이라
 > 추출 시각을 **대략** 역산할 수 있지만, 정밀한 시각원으로 쓸 수는 없다.
 >
 > - 역산값은 실제 추출 시각보다 최대 **6.4µs 이르다**. 하위 6비트가 발급 슬롯 번호로 예약되어
 >   시각부가 절삭되기 때문이다.
-> - 반대로 추출이 몰리면 역산값이 실제보다 **상한 없이 늦어진다**. 슬롯 카운터가 벽시계보다
->   앞서 달릴 때 tick이 그 카운터를 따라가기 때문이다.
+> - 반대로 추출이 몰리면 역산값이 실제보다 **상한 없이 늦어진다**. tick은 **시각 기준값**
+>   (프로세스 시작 시각 + 경과분)과 발급마다 무조건 오르는 슬롯 카운터 중 **큰 쪽**인데,
+>   추출이 몰리면 카운터가 시각 기준값을 앞질러 달리고 tick이 그 카운터를 따라가기 때문이다.
 > - tick의 대소는 **같은 스레드 안에서만** 발급 순서와 일치한다. 스레드가 다르면 tick만으로
 >   어느 추출이 먼저였는지 판단할 수 없다.
 >
@@ -118,7 +120,7 @@ raw 수락 ⇔ low ≥ threshold        // 거부되면 블록의 다음 워드�
 | `Hits(userId, numerator, denominator)` | `NextInt32(userId, denominator)`와 동일 | 뽑힌 값이 `numerator` 미만이면 명중(`true`). 명중 확률은 정확히 `numerator/denominator` |
 | `Hits(userId, probability)` (부동소수) | `NextDouble(userId)`와 동일(앞 8바이트) | 뽑힌 값이 `probability` 미만이면 명중(`true`). 거부 없이 직접 재현 |
 | `[min, max)` 범위 오버로드 | 위와 동일 | `range = max − min`으로 뽑은 값에 `min`을 더한다 |
-| `Shuffle` | — | **감사/재현 대상이 아니다** (tick을 반환하지 않음) |
+| `Shuffle` | §4 참조 | 셔플 전체가 tick 하나에서 유도되며 `(seed, userId, tick, n)`으로 순열을 재현한다 |
 
 > **부동소수 유도는 반올림이 없다.** `raw >> 11`은 `[0, 2⁵³)`, `raw >> 8`은 `[0, 2²⁴)` 정수이고
 > 각각 `double`(유효자릿수 53)·`float`(24)로 정확히 변환된다. 곱하는 `2⁻⁵³`·`2⁻²⁴`은 2의 거듭제곱이라
@@ -144,3 +146,48 @@ static int Reproduce(byte[] seed, string userId, long tick, uint max)
     throw new InvalidDataException("저장된 tick의 블록에는 항상 수락 워드가 있어야 한다.");
 }
 ```
+
+## 4. Shuffle 순열 재현
+
+`Shuffle`은 **tick 하나**만 소비하고, 그 tick으로 만든 keystream을 Fisher-Yates에 순서대로 소비한다.
+`(seed, userId, tick, 원소 수 n)`만 있으면 순열이 완전히 결정된다.
+
+### 4.1 keystream
+
+§2와 동일하게 nonce와 시작 counter를 만든 뒤, 워드가 모자랄 때마다 §2.4처럼 counter를 1씩 증가시켜
+다음 64바이트 블록을 잇는다.
+
+```
+nonce[0..8)  = tick (Int64, big-endian)
+nonce[8..12) = hash64(userId)의 상위 32비트 (big-endian)
+counter_k    = hash64(userId)의 하위 32비트 + k     // k = 0, 1, 2, ... (32비트 랩)
+block_k      = ChaCha20_Block(seed, nonce, counter_k)
+```
+
+워드는 각 블록을 앞에서부터 4바이트 **big-endian** 16개로 읽는다. 블록 경계를 넘는 워드는 없다
+(64는 4로 나누어떨어지고, 블록은 항상 워드 경계에서 소진된다).
+
+### 4.2 순열
+
+```
+for i = n-1 down to 1:
+    j = 다음 워드들에 Lemire(N=32, range=i+1)를 적용해 처음 수락된 값   // §3.1
+    swap(a[i], a[j])
+```
+
+거부된 워드는 버리고 다음 워드로 진행한다. 워드 스트림은 스왑 사이에 이어지며(한 블록을 여러 스왑이
+나눠 쓴다), 새 블록으로 넘어가도 tick은 바뀌지 않는다.
+
+> `n ≤ 1`이면 스왑이 없어 tick을 발급하지 않는다. 이때 `out Int64 tick`은 `0`이며, 감사 로그에
+> 기록할 것도 재현할 것도 없다(발급된 tick은 항상 양수다).
+
+라이브러리로는 `AuditableRandom.Shuffle(userId, collection, out tick)`으로 생성하고,
+재현에는 다음 오버로드를 쓴다(`collection`은 `IList<T>` / `Span<T>` / `T[]`).
+
+| 용도 | 호출 |
+|---|---|
+| 현재 등록된 seed로 재현 | `AuditableRandom.Shuffle(userId, tick, collection)` |
+| 과거 seed로 재현(Initialize 불필요) | `AuditableRandom.Shuffle(seed, userId, tick, collection)` |
+
+원소는 **생성 당시와 같은 순서**로 넣어야 한다. Fisher-Yates는 시작 배열에 순열을 적용하는 것이라,
+시작 순서가 다르면 같은 keystream이라도 결과가 달라진다.

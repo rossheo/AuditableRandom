@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Security.Cryptography;
 using Witness;
 using Xunit.Abstractions;
@@ -492,7 +493,7 @@ public class NoWinStreakTests(ITestOutputHelper output)
 					return (UInt32)(product >> 32);
 			}
 			// 한 블록의 16워드가 모두 거부될 확률은 사실상 0이지만, 전역 NextUInt32와 동형으로
-			// 다음 tick에서 결정론적으로 재시도한다(벽시계 대신 tick+1로 진행).
+			// 다음 tick에서 결정론적으로 재시도한다(새 tick을 발급받는 대신 tick+1로 진행).
 			tick++;
 		}
 	}
@@ -542,7 +543,7 @@ public class InitializeTests
 		byte[] seed = new byte[32];
 		RandomNumberGenerator.Fill(seed);
 
-		// 현재 벽시계 tick보다 확실히 큰 값을 줘서 floor 로직을 실제로 검증한다.
+		// 현재 시각에 해당하는 tick보다 확실히 큰 값을 줘서 floor 로직을 실제로 검증한다.
 		Int64 resume = DateTime.UtcNow.Ticks + TimeSpan.FromDays(3650).Ticks;
 		Assert.False(AuditableRandom.IsInitialized); // Initialize 전에는 false
 		AuditableRandom.Initialize(seed, resume);
@@ -577,6 +578,27 @@ public class InitializeTests
 		List<Int32> userItems = Enumerable.Range(0, 150).ToList();
 		AuditableRandom.Shuffle("shuffle-user", userItems);
 		Assert.Equal(Enumerable.Range(0, 150), userItems.OrderBy(x => x));
+
+		// A3 보강: Shuffle도 tick을 반환해야 resumeAfterTick 계약(발급 tick의 최댓값 기록)을 지킬 수 있다.
+		// 셔플 전체가 tick 하나에서 유도되므로, 그 tick 하나만으로 순열이 재현되어야 한다.
+		// (여러 tick을 소비하던 이전 구현이라면 이 재현이 성립할 수 없다.)
+		List<Int32> shuffled = Enumerable.Range(0, 500).ToList();
+		AuditableRandom.Shuffle("audit-shuffle", shuffled, out Int64 shuffleTick);
+		Assert.True(shuffleTick > resume, $"셔플 tick({shuffleTick})이 resume({resume})을 초과해야 한다");
+		Assert.Equal(Enumerable.Range(0, 500), shuffled.OrderBy(x => x));
+
+		List<Int32> replayGlobal = Enumerable.Range(0, 500).ToList();
+		AuditableRandom.Shuffle("audit-shuffle", shuffleTick, replayGlobal);
+		Assert.Equal(shuffled, replayGlobal);
+
+		// 명시 seed 재현 경로도 전역 키 경로와 같은 순열을 내야 한다.
+		List<Int32> replaySeed = Enumerable.Range(0, 500).ToList();
+		AuditableRandom.Shuffle(seed, "audit-shuffle", shuffleTick, replaySeed);
+		Assert.Equal(shuffled, replaySeed);
+
+		// 스왑이 없으면 tick을 발급하지 않는다(0). 발급된 tick은 항상 양수이므로 구분된다.
+		AuditableRandom.Shuffle("audit-shuffle", new Int32[1], out Int64 emptyTick);
+		Assert.Equal(0L, emptyTick);
 
 		// Fill 라운드트립: 전역 경로로 생성한 임의 길이 keystream을
 		// (seed, userId, tick)만으로 동일하게 재현한다(멀티블록 + 64바이트 미만 꼬리 포함).
@@ -959,6 +981,15 @@ public class InitializeValidationTests
 		Assert.Throws<ArgumentException>(() => AuditableRandom.Initialize(new byte[31]));          // 배열 오버로드
 		Assert.Throws<ArgumentException>(() => AuditableRandom.Initialize(new byte[33].AsSpan())); // Span 오버로드
 		Assert.Throws<ArgumentOutOfRangeException>(() => AuditableRandom.Initialize(new byte[32].AsSpan(), -1L));
+
+		// 상한 초과: 정상 발급 tick은 프로세스 시작 시각에서 출발해 발급 1회당 64씩만 오르므로
+		// DateTime.MaxValue.Ticks에 닿지 않는다 — 초과 값은 손상된 기록이다.
+		// 검사가 없으면 슬롯 바닥이 Int64 상단에 붙어 captured + SlotCount가 음수로 오버플로하고,
+		// Math.Max가 시각 기준값을 고르면서 예외 없이 floor가 사라진다(A3 보장이 조용히 무효화된다).
+		Assert.Throws<ArgumentOutOfRangeException>(
+			() => AuditableRandom.Initialize(new byte[32].AsSpan(), DateTime.MaxValue.Ticks + 1));
+		Assert.Throws<ArgumentOutOfRangeException>(
+			() => AuditableRandom.Initialize(new byte[32], Int64.MaxValue));
 	}
 }
 
@@ -1174,4 +1205,202 @@ public class SpanBlockOverloadTests
 	public void SpanOverload_TooSmallDestination_Throws() =>
 		Assert.Throws<ArgumentException>(() =>
 			AuditableRandom.GetBlockChaCha20(Seed(), "u", 42L, new byte[63]));
+}
+
+/// <summary>
+/// Shuffle 순열 재현(AUDIT.md §4). 명시 seed 경로만 쓰므로 전역 Initialize와 무관하게 독립 실행된다.
+/// </summary>
+public class ShuffleReproductionTests
+{
+	private static byte[] Seed()
+	{
+		byte[] s = new byte[32];
+		for (Int32 i = 0; i < s.Length; i++)
+			s[i] = (byte)(i * 7 + 1);
+		return s;
+	}
+
+	/// <summary>
+	/// AUDIT.md §4를 스펙 그대로 재구현한다. keystream은 <c>Fill</c>(§2.4의 counter 증가 규칙)로 얻으므로
+	/// Shuffle 구현과 코드를 공유하지 않는다 — 셔플이 정말 "tick 하나 + counter 증가"로 유도되는지
+	/// 독립적으로 검증하는 것이 목적이다.
+	/// </summary>
+	private static Int32[] ReproducePerSpec(byte[] seed, string userId, Int64 tick, Int32 n)
+	{
+		// n=2000이면 워드가 2000개 남짓 필요하다. 거부를 넉넉히 감안해 32KiB(8192워드)를 뽑아 둔다.
+		byte[] stream = new byte[64 * 512];
+		AuditableRandom.Fill(seed, userId, tick, stream);
+
+		Int32[] a = Enumerable.Range(0, n).ToArray();
+		Int32 pos = 0;
+		for (Int32 i = n - 1; i > 0; --i)
+		{
+			UInt32 range = (UInt32)(i + 1);
+			while (true)
+			{
+				UInt32 raw = BinaryPrimitives.ReadUInt32BigEndian(stream.AsSpan(pos, 4));
+				pos += 4;
+				UInt64 product = (UInt64)raw * range;
+				UInt32 low = (UInt32)product;
+				if (low >= range || low >= unchecked(0u - range) % range)
+				{
+					Int32 j = (Int32)(product >> 32);
+					(a[i], a[j]) = (a[j], a[i]);
+					break;
+				}
+			}
+		}
+		return a;
+	}
+
+	[Theory]
+	[InlineData(2)]
+	[InlineData(17)]
+	[InlineData(64)]    // 정확히 4블록 경계 근처
+	[InlineData(500)]
+	[InlineData(2000)]  // 멀티블록(counter 증가)이 확실히 일어나는 크기
+	public void ExplicitSeed_MatchesAuditSpec(Int32 n)
+	{
+		byte[] seed = Seed();
+		Int32[] actual = Enumerable.Range(0, n).ToArray();
+		AuditableRandom.Shuffle(seed, "spec-user", 424242L, actual);
+
+		Assert.Equal(ReproducePerSpec(seed, "spec-user", 424242L, n), actual);
+		Assert.Equal(Enumerable.Range(0, n), actual.OrderBy(x => x)); // 유효 순열
+	}
+
+	[Fact]
+	public void SameTick_ReproducesIdentically_AndDifferentTickDiverges()
+	{
+		byte[] seed = Seed();
+		Int32[] a = Enumerable.Range(0, 300).ToArray();
+		Int32[] b = Enumerable.Range(0, 300).ToArray();
+		Int32[] c = Enumerable.Range(0, 300).ToArray();
+
+		AuditableRandom.Shuffle(seed, "u", 99L, a);
+		AuditableRandom.Shuffle(seed, "u", 99L, b);
+		AuditableRandom.Shuffle(seed, "u", 100L, c);
+
+		Assert.Equal(a, b);
+		Assert.NotEqual(a, c);
+	}
+
+	[Fact]
+	public void DifferentUserId_Diverges()
+	{
+		byte[] seed = Seed();
+		Int32[] a = Enumerable.Range(0, 300).ToArray();
+		Int32[] b = Enumerable.Range(0, 300).ToArray();
+
+		AuditableRandom.Shuffle(seed, "alice", 99L, a);
+		AuditableRandom.Shuffle(seed, "bob", 99L, b);
+
+		Assert.NotEqual(a, b);
+	}
+
+	[Fact]
+	public void ListAndSpanAndArrayOverloads_Agree()
+	{
+		byte[] seed = Seed();
+		Int32[] viaArray = Enumerable.Range(0, 300).ToArray();
+		List<Int32> viaList = Enumerable.Range(0, 300).ToList();
+		// List<T>는 Span 경로로 넘어가므로, 그 경로를 우회하는 IList 구현으로도 확인한다.
+		IList<Int32> viaIList = new System.Collections.ObjectModel.Collection<Int32>(
+			Enumerable.Range(0, 300).ToList());
+		Span<Int32> viaSpan = Enumerable.Range(0, 300).ToArray();
+
+		AuditableRandom.Shuffle(seed, "u", 7L, viaArray);
+		AuditableRandom.Shuffle(seed, "u", 7L, viaList);
+		AuditableRandom.Shuffle(seed, "u", 7L, viaIList);
+		AuditableRandom.Shuffle(seed, "u", 7L, viaSpan);
+
+		Assert.Equal(viaArray, viaList);
+		Assert.Equal(viaArray, viaIList);
+		Assert.Equal(viaArray, viaSpan.ToArray());
+	}
+
+	[Fact]
+	public void InvalidArguments_Throw()
+	{
+		byte[] seed = Seed();
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Shuffle(null!, "u", 1L, new Int32[4]));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Shuffle(seed, null!, 1L, new Int32[4]));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Shuffle(seed, "u", 1L, (Int32[])null!));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Shuffle(seed, "u", 1L, (IList<Int32>)null!));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.Shuffle(new byte[31], "u", 1L, new Int32[4]));
+		Assert.Throws<ArgumentOutOfRangeException>(() => AuditableRandom.Shuffle(seed, "u", -1L, new Int32[4]));
+		// 전역 키 재현 경로의 음수 tick도 거부한다(Initialize 여부와 무관하게 인자 검증이 먼저다).
+		Assert.Throws<ArgumentOutOfRangeException>(() => AuditableRandom.Shuffle("u", -1L, new Int32[4]));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Shuffle(null!, 1L, new Int32[4]));
+	}
+}
+
+/// <summary>
+/// Stopwatch 경과분 → 100ns 환산. 실행 플랫폼은 세 경로(항등·정수 나눗셈·부동소수 곱) 중
+/// 하나만 타므로, 주파수를 인자로 받는 internal 오버로드로 나머지 경로도 검증한다.
+/// 순수 산술이라 전역 상태와 무관하게 독립 실행된다.
+/// </summary>
+public class TickConversionTests
+{
+	// 실제로 만날 법한 경과분(0부터 1GHz에서 하루가 넘는 값까지) + 나눗수 경계값.
+	private static readonly Int64[] Elapsed =
+	[
+		0L, 1L, 9L, 99L, 100L, 101L, 999L, 1_000L, 12_345L,
+		1_000_000L, 987_654_321L, 1_000_000_000L, 86_400_000_000_000L, 100_000_000_000_000L,
+	];
+
+	private static Int64 ExactTruncated(Int64 elapsed, Int64 frequency) =>
+		(Int64)(new BigInteger(elapsed) * 10_000_000 / frequency);
+
+	[Theory]
+	[InlineData(10_000_000L)]      // Windows QPC — 항등 경로
+	[InlineData(1_000_000_000L)]   // Linux nanosecond 타임스탬프 — 정수 나눗셈 경로
+	[InlineData(100_000_000L)]
+	[InlineData(20_000_000L)]
+	public void IntegerPaths_AreExact(Int64 frequency)
+	{
+		// 항등/정수 나눗셈 경로는 근사가 아니라 정확해야 한다.
+		foreach (Int64 e in Elapsed)
+			Assert.Equal(ExactTruncated(e, frequency), AuditableRandom.ToHundredNanoseconds(e, frequency));
+	}
+
+	[Theory]
+	[InlineData(1_000_000_000L)]
+	[InlineData(100_000_000L)]
+	[InlineData(20_000_000L)]
+	public void IntegerPaths_MatchFormerFloatingPointPath(Int64 frequency)
+	{
+		// 정수 fast path 도입 전의 유일한 경로였던 부동소수 곱과 값이 같아야 한다.
+		// (같지 않으면 Linux에서 tick 환산 결과가 조용히 바뀌는 셈이다.)
+		double scale = 10_000_000.0 / frequency;
+		foreach (Int64 e in Elapsed)
+			Assert.Equal((Int64)(e * scale), AuditableRandom.ToHundredNanoseconds(e, frequency));
+	}
+
+	[Theory]
+	[InlineData(3_579_545L)]   // 옛 PC 타이머 — 10MHz의 배수가 아니라 부동소수 곱 경로
+	[InlineData(1_193_182L)]
+	[InlineData(24_000_000L)]
+	public void NonMultipleFrequency_FallsBackToFloatingPoint_AndStaysClose(Int64 frequency)
+	{
+		Assert.Equal(0L, AuditableRandom.TickDivisorFor(frequency)); // 정수 경로 없음
+		foreach (Int64 e in Elapsed)
+		{
+			Int64 actual = AuditableRandom.ToHundredNanoseconds(e, frequency);
+			Int64 exact = ExactTruncated(e, frequency);
+			// double 유효자릿수(53비트) 한계만큼의 오차만 허용한다.
+			Int64 tolerance = Math.Max(1L, exact >> 40);
+			Assert.InRange(actual, exact - tolerance, exact + tolerance);
+		}
+	}
+
+	[Fact]
+	public void TickDivisorFor_SelectsIntegerPathOnlyForProperMultiples()
+	{
+		Assert.Equal(0L, AuditableRandom.TickDivisorFor(10_000_000L));    // 항등은 나눗셈 대신 항등 분기
+		Assert.Equal(100L, AuditableRandom.TickDivisorFor(1_000_000_000L));
+		Assert.Equal(10L, AuditableRandom.TickDivisorFor(100_000_000L));
+		Assert.Equal(0L, AuditableRandom.TickDivisorFor(3_579_545L));
+		Assert.Equal(0L, AuditableRandom.TickDivisorFor(1_000_000L));     // 10MHz 미만은 배수가 아니다
+	}
 }

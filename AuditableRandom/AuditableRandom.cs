@@ -23,9 +23,10 @@ namespace Witness;
 /// <see cref="DateTime.Ticks"/>(100ns) 단위 값이라 감사 로그의 tick으로 추출 시각을 <b>대략</b>
 /// 역산할 수 있다. 정밀한 시각원으로 쓰지 말 것 — 역산값은 실제 추출 시각보다 최대 6.4µs
 /// 이르거나(하위 6비트가 슬롯 번호라 절삭된다), 추출이 몰리면 <b>상한 없이 늦을</b> 수 있다.
-/// 슬롯 카운터가 벽시계보다 앞서 달릴 때 tick이 그 카운터를 따라가기 때문이다.</description></item>
+/// 슬롯 카운터가 <b>시각 기준값</b>(프로세스 시작 시각 + 경과분)을 앞질러 달릴 때 tick이 그 카운터를
+/// 따라가기 때문이다.</description></item>
 /// <item><description>tick은 <b>같은 스레드 안에서만</b> 발급 순서대로 증가한다. 스레드가 다르면 tick의
-/// 대소로 발급 순서를 판단할 수 없다(추출이 몰리면 슬롯 카운터가 벽시계보다 앞서 달리고, 얼마나
+/// 대소로 발급 순서를 판단할 수 없다(추출이 몰리면 슬롯 카운터가 시각 기준값을 앞질러 달리고, 얼마나
 /// 앞서는지는 슬롯마다 다르다). 감사 재현은 tick 값 자체만 쓰므로 영향이 없고,
 /// <c>resumeAfterTick</c>도 최댓값만 필요해 영향이 없다.</description></item>
 /// </list>
@@ -38,6 +39,7 @@ public static class AuditableRandom
 {
 	private const Int32 KeySize = 32;
 	private const Int32 BlockSize = 64;
+	private const Int32 NonceSize = 12;
 
 	// tick의 기본 베이스로 프로세스 시작 시각(UTC)을 쓰고, 이후 증분은 고해상도 타임스탬프로 만든다.
 	// 실제 증가는 슬롯 카운터 단위로 일어난다(GetUniqueExecutionTicks 참고).
@@ -49,10 +51,26 @@ public static class AuditableRandom
 	private static readonly double _tickScale = 10_000_000.0 / Stopwatch.Frequency;
 	// Stopwatch가 100ns 해상도(10MHz)면 환산이 항등이라 매 추출의 부동소수 곱을 건너뛴다.
 	// (Windows의 QPC는 일반적으로 10MHz라 이 빠른 경로를 탄다.)
-	private static readonly bool _tickScaleIsIdentity = Stopwatch.Frequency == 10_000_000L;
+	private static readonly bool _tickScaleIsIdentity = Stopwatch.Frequency == HundredNanosecondFrequency;
+	// Frequency가 10MHz의 정수배면(Linux의 nanosecond 타임스탬프가 1GHz라 여기 해당한다)
+	// 나눗셈 한 번으로 오차 없이 환산된다. 항등(10MHz)일 때는 0이라 위 분기가 먼저 걸린다 —
+	// 나눗수가 런타임 값이면 JIT이 접지 못해, 항등 분기보다 비싼 실제 나눗셈이 남기 때문이다.
+	// 둘 다 아닌 드문 주파수만 부동소수 곱 경로로 떨어진다.
+	private static readonly Int64 _tickDivisor = TickDivisorFor(Stopwatch.Frequency);
+	// 100ns(DateTime.Ticks) 단위에 해당하는 타임스탬프 주파수.
+	private const Int64 HundredNanosecondFrequency = 10_000_000L;
 	// 빈 userId는 매번 계산하지 않도록 해시를 사전 계산해 둔다.
 	private static readonly UInt64 _emptyUserIdHash = XxHash3.HashToUInt64(ReadOnlySpan<byte>.Empty);
 	private static Int32 _initialized;
+	// resumeAfterTick의 상한. 슬롯 바닥이 Int64 상단에 붙으면 GetUniqueExecutionTicks의
+	// captured + SlotCount가 unchecked 오버플로로 음수가 되고, Math.Max가 시각 기준값을 고르면서
+	// 예외 없이 바닥이 사라진다 — 재시작 간 유일성 보장이 조용히 무효화되고, 그 순간 슬롯 카운터도
+	// 뒤로 물러나 "스레드 내 발급 순서 증가"가 깨진다.
+	// 정상 경로는 이 상한에 닿지 않는다. tick은 프로세스 시작 시각(UtcNow.Ticks)에서 출발하고,
+	// 카운터가 시각 기준값을 앞지르더라도 발급 1회당 SlotCount(64)씩만 오르기 때문이다 —
+	// 2026년의 시작 시각(약 6.4e17)에서 상한(약 3.16e18)까지 가려면 한 슬롯에서만 4e16회를 발급해야 한다.
+	// 따라서 상한을 넘는 입력은 손상된 값이며 Initialize에서 바로 실패시키는 편이 낫다.
+	private static readonly Int64 MaxResumeTick = DateTime.MaxValue.Ticks;
 
 	// tick 하위 SlotBits 비트는 발급 슬롯 번호로 예약한다. 슬롯마다 독립된 카운터를 두어
 	// 스레드들이 하나의 전역 카운터를 두고 경합하지 않게 하는 것이 목적이다.
@@ -60,7 +78,7 @@ public static class AuditableRandom
 	// 이 불변식 덕분에 서로 다른 슬롯이 낸 tick은 하위 비트부터 다르므로 절대 충돌하지 않고,
 	// 같은 슬롯 안에서는 카운터가 단조 증가하므로 역시 충돌하지 않는다.
 	// 대가는 시각 해상도다 — tick의 시각부가 SlotCount×100ns 단위로 절삭된다.
-	// (역산 시각이 실제보다 늦어지는 쪽은 이 절삭이 아니라 카운터가 벽시계를 앞지르는 데서 온다.
+	// (역산 시각이 실제보다 늦어지는 쪽은 이 절삭이 아니라 카운터가 시각 기준값을 앞지르는 데서 온다.
 	//  그쪽은 상한이 없으며, 슬롯 분할 이전의 전역 카운터 구조에도 있던 성질이다.)
 	// 슬롯 수보다 많은 스레드가 동시에 돌면(스레드풀 스레드는 ID가 재활용된다) 일부 스레드가 슬롯을
 	// 공유해 그 카운터에서 직렬화된다. 64슬롯이면 32스레드까지는 거의 선형으로 확장되므로
@@ -142,19 +160,25 @@ public static class AuditableRandom
 	/// <param name="resumeAfterTick">
 	/// 이전 실행에서 발급한 tick의 <b>최댓값</b>. 이후 발급되는 모든 tick이 이 값을 반드시 초과하도록 보장해,
 	/// 같은 seed를 재사용하는 재시작 간에 (seed, nonce) 재사용을 방지한다.
-	/// 효과를 보려면 호출자가 발급된 tick의 최댓값(Next/GetBlock의 out tick)을 내구성 있게 저장했다가
-	/// 다음 시작 시 그 값을 넘겨야 한다. 멀티스레드로 추출한다면 마지막에 관측한 tick이 아니라
+	/// 효과를 보려면 호출자가 발급된 tick의 최댓값(Next/GetBlock/Fill/Shuffle의 out tick)을 내구성 있게
+	/// 저장했다가 다음 시작 시 그 값을 넘겨야 한다. tick을 발급하는 모든 공개 경로에 out 오버로드가 있으므로,
+	/// 그 오버로드만 쓰면 발급된 tick을 빠짐없이 관측할 수 있다. 멀티스레드로 추출한다면 마지막에 관측한 tick이 아니라
 	/// 최댓값을 기록해야 한다 — tick의 대소는 같은 스레드 안에서만 발급 순서와 일치하므로
 	/// 나중에 발급된 tick이 더 작을 수 있다.
 	/// 0이면 system clock 기준만 사용하며 재시작 간 유일성은 보장되지 않는다.
 	/// </param>
 	/// <exception cref="ArgumentException">seed 길이가 32바이트가 아닌 경우</exception>
-	/// <exception cref="ArgumentOutOfRangeException">resumeAfterTick이 음수인 경우</exception>
+	/// <exception cref="ArgumentOutOfRangeException">
+	/// resumeAfterTick이 음수이거나 <see cref="DateTime.MaxValue"/>의 Ticks를 초과하는 경우.
+	/// 정상 발급 tick은 프로세스 시작 시각에서 출발해 발급 1회당 64씩만 오르므로 그 상한에 닿지 않는다.
+	/// 초과 값은 손상된 기록으로 보고 거부한다.
+	/// </exception>
 	/// <exception cref="InvalidOperationException">이미 초기화된 경우</exception>
 	public static void Initialize(ReadOnlySpan<byte> seed, Int64 resumeAfterTick)
 	{
 		ThrowIfInvalidSeedLength(seed);
 		ArgumentOutOfRangeException.ThrowIfNegative(resumeAfterTick);
+		ArgumentOutOfRangeException.ThrowIfGreaterThan(resumeAfterTick, MaxResumeTick);
 
 		if (Interlocked.CompareExchange(ref _initialized, 1, 0) != 0)
 			throw new InvalidOperationException("AuditableRandom은 이미 초기화되었습니다.");
@@ -620,30 +644,54 @@ public static class AuditableRandom
 		return NextDouble(userId, out tick) < probability;
 	}
 
-	/// <summary>빈 사용자로 셔플한다. <see cref="Shuffle{T}(string, IList{T})"/> 참조.</summary>
+	/// <summary>빈 사용자로 셔플한다. <see cref="Shuffle{T}(string, IList{T}, out Int64)"/> 참조.</summary>
 	public static void Shuffle<T>(IList<T> list) =>
-		Shuffle(string.Empty, list);
+		Shuffle(string.Empty, list, out _);
 
-	/// <summary>빈 사용자로 셔플한다. <see cref="Shuffle{T}(string, Span{T})"/> 참조.</summary>
+	/// <summary>빈 사용자로 셔플하고 감사용 tick을 받는다. <see cref="Shuffle{T}(string, IList{T}, out Int64)"/> 참조.</summary>
+	public static void Shuffle<T>(IList<T> list, out Int64 tick) =>
+		Shuffle(string.Empty, list, out tick);
+
+	/// <summary>빈 사용자로 셔플한다. <see cref="Shuffle{T}(string, Span{T}, out Int64)"/> 참조.</summary>
 	public static void Shuffle<T>(Span<T> span) =>
-		Shuffle(string.Empty, span);
+		Shuffle(string.Empty, span, out _);
 
-	/// <summary>빈 사용자로 셔플한다. <see cref="Shuffle{T}(string, T[])"/> 참조.</summary>
+	/// <summary>빈 사용자로 셔플하고 감사용 tick을 받는다. <see cref="Shuffle{T}(string, Span{T}, out Int64)"/> 참조.</summary>
+	public static void Shuffle<T>(Span<T> span, out Int64 tick) =>
+		Shuffle(string.Empty, span, out tick);
+
+	/// <summary>빈 사용자로 셔플한다. <see cref="Shuffle{T}(string, T[], out Int64)"/> 참조.</summary>
 	public static void Shuffle<T>(T[] array) =>
-		Shuffle(string.Empty, array);
+		Shuffle(string.Empty, array, out _);
+
+	/// <summary>빈 사용자로 셔플하고 감사용 tick을 받는다. <see cref="Shuffle{T}(string, T[], out Int64)"/> 참조.</summary>
+	public static void Shuffle<T>(T[] array, out Int64 tick) =>
+		Shuffle(string.Empty, array, out tick);
+
+	/// <summary>userId에 바인딩해 셔플한다. <see cref="Shuffle{T}(string, IList{T}, out Int64)"/> 참조.</summary>
+	public static void Shuffle<T>(string userId, IList<T> list) =>
+		Shuffle(userId, list, out _);
 
 	/// <summary>
-	/// userId에 바인딩한 keystream으로 수행하는 Fisher-Yates 셔플.
-	/// 셔플 결과는 감사/재현 대상이 아니므로(틱을 저장하지 않음)
-	/// 한 ChaCha20 블록(16워드)을 여러 스왑에 재사용해 블록 생성을 줄인다.
+	/// userId에 바인딩한 keystream으로 수행하는 Fisher-Yates 셔플. 감사용 <paramref name="tick"/>을 받는다.
+	/// 셔플 전체가 <b>tick 하나</b>에서 유도되므로 <c>(seed, userId, tick, 원소 수)</c>만으로 순열을 재현할 수 있다
+	/// (<c>docs/AUDIT.md</c> §4). 재현에는 <see cref="Shuffle{T}(string, Int64, IList{T})"/>를 쓴다.
 	/// </summary>
 	/// <remarks>
-	/// 인자 검증(null)은 원소 수와 무관하게 즉시 수행하지만, 초기화 검사는 RNG를 실제로 쓸 때만 한다.
-	/// 따라서 원소가 1개 이하면 스왑이 없어 <c>Initialize()</c> 없이도 성공한다(no-op은 no-op으로 유지).
+	/// 한 ChaCha20 블록(16워드)을 여러 스왑에 재사용하고, 블록이 소진되면 <see cref="Fill(string, Span{byte}, out Int64)"/>와
+	/// 같은 방식으로 counter만 1씩 증가시킨다(tick은 그대로). 따라서 원소 수와 무관하게 tick은 정확히 하나만 소비된다.
+	/// <para>
+	/// 인자 검증(null)은 원소 수와 무관하게 즉시 수행하지만, 초기화 검사와 tick 발급은 RNG를 실제로 쓸 때만 한다.
+	/// 따라서 원소가 1개 이하면 스왑이 없어 <c>Initialize()</c> 없이도 성공하며(no-op은 no-op으로 유지),
+	/// 이때 <paramref name="tick"/>은 발급되지 않았다는 뜻으로 <c>0</c>이 된다(발급된 tick은 항상 양수다).
+	/// </para>
 	/// </remarks>
+	/// <param name="userId">결과를 바인딩할 사용자 식별 문자열(빈 문자열이면 빈 사용자)</param>
+	/// <param name="list">제자리에서 셔플할 대상</param>
+	/// <param name="tick">셔플 전체에 사용된 고유 틱 — Audit Log 저장용. 스왑이 없었으면 <c>0</c></param>
 	/// <exception cref="ArgumentNullException"><paramref name="userId"/> 또는 <paramref name="list"/>가 null인 경우</exception>
 	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
-	public static void Shuffle<T>(string userId, IList<T> list)
+	public static void Shuffle<T>(string userId, IList<T> list, out Int64 tick)
 	{
 		// 원소가 1개 이하라 스왑이 없어도 null 인자는 일관되게 즉시 거부한다.
 		ArgumentNullException.ThrowIfNull(userId);
@@ -652,85 +700,317 @@ public static class AuditableRandom
 		// List<T>/배열은 Span 경로로 보내 스왑마다 발생하는 인터페이스 가상 호출을 제거한다.
 		if (list is List<T> concreteList)
 		{
-			Shuffle(userId, CollectionsMarshal.AsSpan(concreteList));
+			Shuffle(userId, CollectionsMarshal.AsSpan(concreteList), out tick);
 			return;
 		}
 		if (list is T[] array)
 		{
-			Shuffle(userId, array.AsSpan());
+			Shuffle(userId, array.AsSpan(), out tick);
 			return;
 		}
 
-		Int32 n = list.Count;
-		if (n <= 1)
+		if (list.Count <= 1)
+		{
+			tick = 0;   // 발급하지 않았음을 나타낸다.
+			return;
+		}
+
+		ThrowIfNotInitialized();
+		tick = GetUniqueExecutionTicks();
+		ShuffleCore(_keyVecLow, _keyVecHigh, userId, tick, list);
+	}
+
+	/// <summary>userId에 바인딩해 셔플한다. <see cref="Shuffle{T}(string, Span{T}, out Int64)"/> 참조.</summary>
+	public static void Shuffle<T>(string userId, Span<T> span) =>
+		Shuffle(userId, span, out _);
+
+	/// <summary>
+	/// <see cref="Shuffle{T}(string, IList{T}, out Int64)"/>의 Span 오버로드. 인터페이스 가상 호출이 없어 더 빠르며,
+	/// 배열·List(<see cref="System.Runtime.InteropServices.CollectionsMarshal.AsSpan{T}(List{T})"/>) 등에 직접 적용할 수 있다.
+	/// </summary>
+	/// <inheritdoc cref="Shuffle{T}(string, IList{T}, out Int64)" path="/remarks"/>
+	/// <param name="userId">결과를 바인딩할 사용자 식별 문자열(빈 문자열이면 빈 사용자)</param>
+	/// <param name="span">제자리에서 셔플할 대상</param>
+	/// <param name="tick">셔플 전체에 사용된 고유 틱 — Audit Log 저장용. 스왑이 없었으면 <c>0</c></param>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/>가 null인 경우</exception>
+	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
+	public static void Shuffle<T>(string userId, Span<T> span, out Int64 tick)
+	{
+		// 원소가 1개 이하라 스왑이 없어도 null userId는 일관되게 즉시 거부한다.
+		ArgumentNullException.ThrowIfNull(userId);
+		if (span.Length <= 1)
+		{
+			tick = 0;
+			return;
+		}
+
+		ThrowIfNotInitialized();
+		tick = GetUniqueExecutionTicks();
+		ShuffleCore(_keyVecLow, _keyVecHigh, userId, tick, span);
+	}
+
+	/// <summary>userId에 바인딩해 셔플한다. <see cref="Shuffle{T}(string, T[], out Int64)"/> 참조.</summary>
+	public static void Shuffle<T>(string userId, T[] array) =>
+		Shuffle(userId, array, out _);
+
+	/// <summary>
+	/// <see cref="Shuffle{T}(string, Span{T}, out Int64)"/>의 배열 오버로드. 배열 인자가 IList/Span 오버로드 사이에서
+	/// 모호해지지 않도록 명시적으로 제공하며, null을 거부한다.
+	/// </summary>
+	/// <inheritdoc cref="Shuffle{T}(string, IList{T}, out Int64)" path="/remarks"/>
+	/// <param name="userId">결과를 바인딩할 사용자 식별 문자열(빈 문자열이면 빈 사용자)</param>
+	/// <param name="array">제자리에서 셔플할 대상</param>
+	/// <param name="tick">셔플 전체에 사용된 고유 틱 — Audit Log 저장용. 스왑이 없었으면 <c>0</c></param>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/> 또는 <paramref name="array"/>가 null인 경우</exception>
+	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
+	public static void Shuffle<T>(string userId, T[] array, out Int64 tick)
+	{
+		ArgumentNullException.ThrowIfNull(array);
+		Shuffle(userId, array.AsSpan(), out tick);
+	}
+
+	/// <summary>
+	/// 저장된 (tick, userId)로 셔플을 결정론적으로 재현한다(Audit 재현용).
+	/// 생성 당시와 동일한 seed가 등록되어 있고, 원소가 생성 당시와 같은 순서로 들어 있어야 같은 결과가 나온다.
+	/// </summary>
+	/// <remarks>
+	/// <b>재현 전용이다.</b> 여기에 넘기는 <paramref name="tick"/>은 라이브러리가 발급해 감사 로그에 저장해 둔 값이어야 한다.
+	/// 호출자가 임의로 정한 tick을 넘겨 새 셔플을 만드는 용도로 쓰면 nonce 유일성이 깨져
+	/// 같은 <c>(seed, nonce)</c>로 keystream이 재사용될 수 있다.
+	/// 새 셔플이 필요하면 tick을 <b>반환하는</b> 오버로드(<see cref="Shuffle{T}(string, IList{T}, out Int64)"/>)를 쓴다.
+	/// </remarks>
+	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
+	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
+	/// <param name="list">생성 당시와 같은 순서로 원소를 담은 컬렉션(제자리에서 셔플된다)</param>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/> 또는 <paramref name="list"/>가 null인 경우</exception>
+	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우(생성 경로는 음수 tick을 발급하지 않으므로 손상된 감사 로그)</exception>
+	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
+	public static void Shuffle<T>(string userId, Int64 tick, IList<T> list)
+	{
+		ArgumentNullException.ThrowIfNull(userId);
+		ArgumentNullException.ThrowIfNull(list);
+		ArgumentOutOfRangeException.ThrowIfNegative(tick);
+
+		if (list is List<T> concreteList)
+		{
+			Shuffle(userId, tick, CollectionsMarshal.AsSpan(concreteList));
+			return;
+		}
+		if (list is T[] array)
+		{
+			Shuffle(userId, tick, array.AsSpan());
+			return;
+		}
+
+		if (list.Count <= 1)
 			return;
 
 		ThrowIfNotInitialized();
-		Span<byte> block = stackalloc byte[BlockSize];
-		Int32 pos = BlockSize; // BlockSize면 다음 워드 요청 시 새 블록(새 틱)으로 채운다.
+		ShuffleCore(_keyVecLow, _keyVecHigh, userId, tick, list);
+	}
 
-		for (Int32 i = n - 1; i > 0; --i)
+	/// <summary>저장된 (tick, userId)로 셔플을 재현한다. <see cref="Shuffle{T}(string, Int64, IList{T})"/> 참조.</summary>
+	/// <inheritdoc cref="Shuffle{T}(string, Int64, IList{T})" path="/remarks"/>
+	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
+	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
+	/// <param name="span">생성 당시와 같은 순서로 원소를 담은 스팬(제자리에서 셔플된다)</param>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/>가 null인 경우</exception>
+	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우</exception>
+	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
+	public static void Shuffle<T>(string userId, Int64 tick, Span<T> span)
+	{
+		ArgumentNullException.ThrowIfNull(userId);
+		ArgumentOutOfRangeException.ThrowIfNegative(tick);
+		if (span.Length <= 1)
+			return;
+
+		ThrowIfNotInitialized();
+		ShuffleCore(_keyVecLow, _keyVecHigh, userId, tick, span);
+	}
+
+	/// <summary>저장된 (tick, userId)로 셔플을 재현한다. <see cref="Shuffle{T}(string, Int64, IList{T})"/> 참조.</summary>
+	/// <inheritdoc cref="Shuffle{T}(string, Int64, IList{T})" path="/remarks"/>
+	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
+	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
+	/// <param name="array">생성 당시와 같은 순서로 원소를 담은 배열(제자리에서 셔플된다)</param>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/> 또는 <paramref name="array"/>가 null인 경우</exception>
+	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우</exception>
+	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
+	public static void Shuffle<T>(string userId, Int64 tick, T[] array)
+	{
+		ArgumentNullException.ThrowIfNull(array);
+		Shuffle(userId, tick, array.AsSpan());
+	}
+
+	/// <summary>
+	/// 명시한 seed로 셔플을 결정론적으로 재현한다(과거 시드 재현용).
+	/// 전역 상태와 무관하게 동작하므로 Initialize() 없이도 호출할 수 있다.
+	/// </summary>
+	/// <inheritdoc cref="Shuffle{T}(string, Int64, IList{T})" path="/remarks"/>
+	/// <param name="seed">생성 당시 사용한 32바이트 seed</param>
+	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
+	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
+	/// <param name="list">생성 당시와 같은 순서로 원소를 담은 컬렉션(제자리에서 셔플된다)</param>
+	/// <exception cref="ArgumentNullException">seed, userId, list 중 하나가 null인 경우</exception>
+	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우</exception>
+	/// <exception cref="ArgumentException">seed 길이가 32바이트가 아닌 경우</exception>
+	public static void Shuffle<T>(byte[] seed, string userId, Int64 tick, IList<T> list)
+	{
+		ArgumentNullException.ThrowIfNull(seed);
+		ArgumentNullException.ThrowIfNull(userId);
+		ArgumentNullException.ThrowIfNull(list);
+		ArgumentOutOfRangeException.ThrowIfNegative(tick);
+		ThrowIfInvalidSeedLength(seed);
+
+		if (list is List<T> concreteList)
 		{
-			Int32 j = (Int32)NextShuffleIndex(userId, (UInt32)(i + 1), block, ref pos);
+			Shuffle(seed, userId, tick, CollectionsMarshal.AsSpan(concreteList));
+			return;
+		}
+		if (list is T[] array)
+		{
+			Shuffle(seed, userId, tick, array.AsSpan());
+			return;
+		}
+
+		if (list.Count <= 1)
+			return;
+
+		ShuffleCore(
+			Vector128.Create<byte>(seed.AsSpan(0, 16)).AsUInt32(),
+			Vector128.Create<byte>(seed.AsSpan(16, 16)).AsUInt32(),
+			userId, tick, list);
+	}
+
+	/// <summary>명시한 seed로 셔플을 재현한다. <see cref="Shuffle{T}(byte[], string, Int64, IList{T})"/> 참조.</summary>
+	/// <inheritdoc cref="Shuffle{T}(string, Int64, IList{T})" path="/remarks"/>
+	/// <param name="seed">생성 당시 사용한 32바이트 seed</param>
+	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
+	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
+	/// <param name="span">생성 당시와 같은 순서로 원소를 담은 스팬(제자리에서 셔플된다)</param>
+	/// <exception cref="ArgumentNullException">seed 또는 userId가 null인 경우</exception>
+	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우</exception>
+	/// <exception cref="ArgumentException">seed 길이가 32바이트가 아닌 경우</exception>
+	public static void Shuffle<T>(byte[] seed, string userId, Int64 tick, Span<T> span)
+	{
+		ArgumentNullException.ThrowIfNull(seed);
+		ArgumentNullException.ThrowIfNull(userId);
+		ArgumentOutOfRangeException.ThrowIfNegative(tick);
+		ThrowIfInvalidSeedLength(seed);
+		if (span.Length <= 1)
+			return;
+
+		ShuffleCore(
+			Vector128.Create<byte>(seed.AsSpan(0, 16)).AsUInt32(),
+			Vector128.Create<byte>(seed.AsSpan(16, 16)).AsUInt32(),
+			userId, tick, span);
+	}
+
+	/// <summary>명시한 seed로 셔플을 재현한다. <see cref="Shuffle{T}(byte[], string, Int64, IList{T})"/> 참조.</summary>
+	/// <inheritdoc cref="Shuffle{T}(string, Int64, IList{T})" path="/remarks"/>
+	/// <param name="seed">생성 당시 사용한 32바이트 seed</param>
+	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
+	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
+	/// <param name="array">생성 당시와 같은 순서로 원소를 담은 배열(제자리에서 셔플된다)</param>
+	/// <exception cref="ArgumentNullException">seed, userId, array 중 하나가 null인 경우</exception>
+	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우</exception>
+	/// <exception cref="ArgumentException">seed 길이가 32바이트가 아닌 경우</exception>
+	public static void Shuffle<T>(byte[] seed, string userId, Int64 tick, T[] array)
+	{
+		ArgumentNullException.ThrowIfNull(array);
+		Shuffle(seed, userId, tick, array.AsSpan());
+	}
+
+	/// <summary>
+	/// Fisher-Yates 본체(Span). 호출자가 인자 검증·초기화 검사·tick 확보를 마친 뒤에만 부른다.
+	/// 원소가 2개 이상임이 보장된다.
+	/// </summary>
+	private static void ShuffleCore<T>(Vector128<UInt32> keyLow, Vector128<UInt32> keyHigh,
+		string userId, Int64 tick, Span<T> span)
+	{
+		Span<byte> nonce = stackalloc byte[NonceSize];
+		Span<byte> block = stackalloc byte[BlockSize];
+		ShuffleStream stream = new(keyLow, keyHigh, nonce, block, userId, tick);
+
+		for (Int32 i = span.Length - 1; i > 0; --i)
+		{
+			Int32 j = (Int32)stream.NextIndex((UInt32)(i + 1));
+			(span[i], span[j]) = (span[j], span[i]);
+		}
+	}
+
+	/// <inheritdoc cref="ShuffleCore{T}(Vector128{UInt32}, Vector128{UInt32}, string, Int64, Span{T})"/>
+	private static void ShuffleCore<T>(Vector128<UInt32> keyLow, Vector128<UInt32> keyHigh,
+		string userId, Int64 tick, IList<T> list)
+	{
+		Span<byte> nonce = stackalloc byte[NonceSize];
+		Span<byte> block = stackalloc byte[BlockSize];
+		ShuffleStream stream = new(keyLow, keyHigh, nonce, block, userId, tick);
+
+		for (Int32 i = list.Count - 1; i > 0; --i)
+		{
+			Int32 j = (Int32)stream.NextIndex((UInt32)(i + 1));
 			(list[i], list[j]) = (list[j], list[i]);
 		}
 	}
 
 	/// <summary>
-	/// <see cref="Shuffle{T}(string, IList{T})"/>의 Span 오버로드. 인터페이스 가상 호출이 없어 더 빠르며,
-	/// 배열·List(<see cref="System.Runtime.InteropServices.CollectionsMarshal.AsSpan{T}(List{T})"/>) 등에 직접 적용할 수 있다.
+	/// 셔플 한 번이 쓰는 keystream. 하나의 tick으로 nonce와 시작 counter를 정하고, 블록이 소진될 때마다
+	/// counter만 1씩 증가시켜 다음 블록을 만든다(<see cref="FillStreamCore"/>와 같은 규칙).
+	/// 덕분에 셔플 전체가 tick 하나로 재현되고, tick 소비도 셔플당 1회로 고정된다.
 	/// </summary>
-	/// <inheritdoc cref="Shuffle{T}(string, IList{T})" path="/remarks"/>
-	/// <exception cref="ArgumentNullException"><paramref name="userId"/>가 null인 경우</exception>
-	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
-	public static void Shuffle<T>(string userId, Span<T> span)
+	private ref struct ShuffleStream
 	{
-		// 원소가 1개 이하라 스왑이 없어도 null userId는 일관되게 즉시 거부한다.
-		ArgumentNullException.ThrowIfNull(userId);
-		Int32 n = span.Length;
-		if (n <= 1)
-			return;
+		private readonly Vector128<UInt32> _keyLow;
+		private readonly Vector128<UInt32> _keyHigh;
+		private readonly Span<byte> _nonce;
+		private readonly Span<byte> _block;
+		private readonly UInt32 _baseCounter;
+		private UInt32 _blockIndex;
+		private Int32 _pos;
 
-		ThrowIfNotInitialized();
-		Span<byte> block = stackalloc byte[BlockSize];
-		Int32 pos = BlockSize;
-
-		for (Int32 i = n - 1; i > 0; --i)
+		/// <param name="keyLow">키 워드 s4..s7</param>
+		/// <param name="keyHigh">키 워드 s8..s11</param>
+		/// <param name="nonce">12바이트 스크래치(호출자 스택). 생성자가 전부 덮어쓴다.</param>
+		/// <param name="block">64바이트 스크래치(호출자 스택). 첫 워드 요청 시 채워진다.</param>
+		/// <param name="userId">keystream을 바인딩할 사용자 식별 문자열</param>
+		/// <param name="tick">셔플 전체가 공유하는 고유 틱</param>
+		internal ShuffleStream(Vector128<UInt32> keyLow, Vector128<UInt32> keyHigh,
+			Span<byte> nonce, Span<byte> block, string userId, Int64 tick)
 		{
-			Int32 j = (Int32)NextShuffleIndex(userId, (UInt32)(i + 1), block, ref pos);
-			(span[i], span[j]) = (span[j], span[i]);
+			_keyLow = keyLow;
+			_keyHigh = keyHigh;
+			_nonce = nonce;
+			_block = block;
+			BinaryPrimitives.WriteInt64BigEndian(nonce[..8], tick);
+			_baseCounter = WriteUserIdHash(userId, nonce[8..]);
+			_blockIndex = 0;
+			_pos = BlockSize;   // BlockSize면 다음 워드 요청 시 첫 블록을 채운다.
 		}
-	}
 
-	/// <summary>
-	/// <see cref="Shuffle{T}(string, Span{T})"/>의 배열 오버로드. 배열 인자가 IList/Span 오버로드 사이에서
-	/// 모호해지지 않도록 명시적으로 제공하며, null을 거부한다.
-	/// </summary>
-	public static void Shuffle<T>(string userId, T[] array)
-	{
-		ArgumentNullException.ThrowIfNull(array);
-		Shuffle(userId, array.AsSpan());
-	}
-
-	/// <summary>
-	/// 셔플용 [0, range) 거부표본 인덱스를 뽑는다. 64바이트 블록 버퍼(block)와 위치(pos)를
-	/// 여러 스왑에 재사용하며, 소진/거부 시 새 틱으로 블록을 다시 채운다.
-	/// </summary>
-	private static UInt32 NextShuffleIndex(string userId, UInt32 range, Span<byte> block, ref Int32 pos)
-	{
-		// NextUInt32와 동일한 Lemire 거부 표본추출(모듈로 편향 없음). 거부/소진 시 새 워드로 진행.
-		while (true)
+		/// <summary>셔플용 <c>[0, range)</c> 인덱스를 모듈로 편향 없이 뽑는다.</summary>
+		internal UInt32 NextIndex(UInt32 range)
 		{
-			if (pos > BlockSize - 4)
+			// NextUInt32와 동일한 Lemire 거부 표본추출(모듈로 편향 없음). 거부/소진 시 다음 워드로 진행.
+			while (true)
 			{
-				FillBlock(userId, GetUniqueExecutionTicks(), block);
-				pos = 0;
-			}
+				if (_pos > BlockSize - 4)
+				{
+					// counter는 [_baseCounter, _baseCounter + 블록수)를 훑는다. 블록수가 2^32 이하인 한
+					// (2의 보수로 랩되더라도) 모든 블록의 counter가 달라 keystream이 겹치지 않는다.
+					// Fisher-Yates는 n-1회 스왑이고 블록당 16워드라, 거부를 포함해도 필요한 블록은
+					// 기댓값 기준 (n-1)/8 수준이다. n은 Int32 길이라 2^31 미만이고, 2^32블록에 도달하려면
+					// 기댓값의 16배가 2^27회 이상 연속으로 나와야 해 사실상 불가능하다.
+					BlockCore(_keyLow, _keyHigh, unchecked(_baseCounter + _blockIndex), _nonce, _block);
+					_blockIndex++;
+					_pos = 0;
+				}
 
-			UInt32 raw = BinaryPrimitives.ReadUInt32BigEndian(block.Slice(pos, 4));
-			pos += 4;
-			if (TryReduce(raw, range, out UInt32 value))
-				return value;
+				UInt32 raw = BinaryPrimitives.ReadUInt32BigEndian(_block.Slice(_pos, 4));
+				_pos += 4;
+				if (TryReduce(raw, range, out UInt32 value))
+					return value;
+			}
 		}
 	}
 
@@ -904,7 +1184,7 @@ public static class AuditableRandom
 		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfNotInitialized();
 
-		Span<byte> nonce = stackalloc byte[12];
+		Span<byte> nonce = stackalloc byte[NonceSize];
 		BinaryPrimitives.WriteInt64BigEndian(nonce[..8], tick);
 		UInt32 counter = WriteUserIdHash(userId, nonce[8..]);
 
@@ -929,7 +1209,7 @@ public static class AuditableRandom
 		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfInvalidSeedLength(seed);
 
-		Span<byte> nonce = stackalloc byte[12];
+		Span<byte> nonce = stackalloc byte[NonceSize];
 		BinaryPrimitives.WriteInt64BigEndian(nonce[..8], tick);
 		UInt32 counter = WriteUserIdHash(userId, nonce[8..]);
 
@@ -1019,7 +1299,7 @@ public static class AuditableRandom
 	{
 		ThrowIfNotInitialized();
 
-		Span<byte> nonce = stackalloc byte[12];
+		Span<byte> nonce = stackalloc byte[NonceSize];
 		BinaryPrimitives.WriteInt64BigEndian(nonce[..8], tick);
 		UInt32 counter = WriteUserIdHash(userId, nonce[8..]);
 
@@ -1031,7 +1311,7 @@ public static class AuditableRandom
 	/// </summary>
 	private static void FillBlock(byte[] seed, string userId, Int64 tick, Span<byte> destination)
 	{
-		Span<byte> nonce = stackalloc byte[12];
+		Span<byte> nonce = stackalloc byte[NonceSize];
 		BinaryPrimitives.WriteInt64BigEndian(nonce[..8], tick);
 		UInt32 counter = WriteUserIdHash(userId, nonce[8..]);
 
@@ -1157,14 +1437,16 @@ public static class AuditableRandom
 		ref Int64 cell = ref _tickCells[slot * CellStride];
 
 		// 경과 타임스탬프를 100ns 단위로 환산해 _tickBase(UtcNow.Ticks, 100ns 단위)에 더하고,
-		// 하위 SlotBits를 슬롯 번호로 덮어 저장 불변식을 맞춘다.
+		// 하위 SlotBits를 슬롯 번호로 덮어 저장 불변식을 맞춘다. 이렇게 만든 timeSlotted를 이후
+		// "시각 기준값"이라 부른다 — 실제로 흐른 시각을 나타내며, 발급마다 무조건 오르는 슬롯 카운터
+		// (captured + SlotCount)와 Math.Max로 겨뤄 큰 쪽이 tick이 된다.
 		// 해상도가 10MHz면 환산이 항등이라 부동소수 곱을 생략한다.
 		// 이 읽기는 CAS 루프 밖에 둔다. 안에 두면 재시도마다 타임스탬프를 다시 읽어, 경합이 심할수록
 		// 재시도가 늘고 재시도가 늘수록 타임스탬프 읽기가 늘어나는 되먹임이 생긴다.
-		// 재시도가 잦은 구간은 카운터가 벽시계보다 앞서 달리는 구간이라 어차피 captured + SlotCount가
+		// 재시도가 잦은 구간은 카운터가 시각 기준값을 앞질러 달리는 구간이라 어차피 captured + SlotCount가
 		// 선택되므로, 갱신된 시각은 쓰이지도 않는다.
 		Int64 elapsed = Stopwatch.GetTimestamp() - _startTimestamp;
-		Int64 elapsed100ns = _tickScaleIsIdentity ? elapsed : (Int64)(elapsed * _tickScale);
+		Int64 elapsed100ns = ToHundredNanoseconds(elapsed);
 		Int64 timeSlotted = ((_tickBase + elapsed100ns) & ~(Int64)SlotMask) | (UInt32)slot;
 
 		Int64 captured, next;
@@ -1180,6 +1462,47 @@ public static class AuditableRandom
 
 		return next;
 	}
+
+	/// <summary>
+	/// Stopwatch 타임스탬프 경과분을 100ns 단위(<see cref="DateTime.Ticks"/>)로 환산한다.
+	/// 10MHz면 항등이라 그대로 쓰고, 10MHz의 정수배면(Linux의 1GHz) 정수 나눗셈 한 번으로 끝내며,
+	/// 그 외 드문 주파수만 부동소수 곱으로 떨어진다. 셋 다 0으로 향하는 절삭이라 결과가 일치한다.
+	/// 실행 플랫폼은 세 경로 중 하나만 타므로, 나머지 경로도 검증할 수 있도록
+	/// 주파수를 인자로 받는 오버로드를 internal로 공개한다.
+	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static Int64 ToHundredNanoseconds(Int64 elapsed) =>
+		ToHundredNanoseconds(elapsed, _tickScaleIsIdentity, _tickDivisor, _tickScale);
+
+	/// <summary>
+	/// 임의의 주파수로 환산한다. 실행 경로가 쓰는 선택자(항등 여부·나눗수·계수)를 그 주파수로부터
+	/// 똑같이 유도해 <see cref="ToHundredNanoseconds(Int64, bool, Int64, double)"/>에 넘기므로,
+	/// 이 오버로드를 검증하면 실행 경로도 함께 검증된다.
+	/// </summary>
+	/// <param name="elapsed">Stopwatch 타임스탬프 경과분(음수가 아니어야 한다)</param>
+	/// <param name="frequency">환산에 쓸 <see cref="Stopwatch.Frequency"/> 값</param>
+	internal static Int64 ToHundredNanoseconds(Int64 elapsed, Int64 frequency) =>
+		ToHundredNanoseconds(elapsed, frequency == HundredNanosecondFrequency, TickDivisorFor(frequency),
+			(double)HundredNanosecondFrequency / frequency);
+
+	/// <summary>환산 본체. 실행 경로와 테스트 경로가 이 하나를 공유한다.</summary>
+	private static Int64 ToHundredNanoseconds(Int64 elapsed, bool isIdentity, Int64 divisor, double scale)
+	{
+		if (isIdentity)
+			return elapsed;
+		if (divisor != 0L)
+			return elapsed / divisor;
+		return (Int64)(elapsed * scale);
+	}
+
+	/// <summary>
+	/// 주파수가 100ns 단위의 정수배면 그 배수를, 아니면 0(정수 경로 없음)을 돌려준다.
+	/// 항등(10MHz)도 0으로 두어 나눗셈 대신 항등 분기를 타게 한다.
+	/// </summary>
+	internal static Int64 TickDivisorFor(Int64 frequency) =>
+		frequency != HundredNanosecondFrequency && frequency % HundredNanosecondFrequency == 0
+			? frequency / HundredNanosecondFrequency
+			: 0L;
 
 	/// <summary>location 값을 value 미만일 때만 value로 끌어올린다(원자적).</summary>
 	private static void InterlockedMax(ref Int64 location, Int64 value)
