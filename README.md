@@ -51,6 +51,10 @@ byte[] past = AuditableRandom.GetBlockChaCha20(oldSeed, "user-123", tick);
 ```
 
 > `Initialize`는 프로세스 수명 동안 **한 번만** 성공한다(이중 호출 시 예외). seed는 정확히 32바이트여야 한다.
+>
+> **동시에 실행되는 인스턴스마다 seed가 달라야 한다.** tick은 프로세스 안에서만 유일하므로, 같은 seed를 쓰는
+> 서버 여러 대는 같은 tick을 발급해 결과가 그대로 겹칠 수 있다. 감사 로그에는 어느 seed(인스턴스)로
+> 추출했는지도 함께 기록한다. (아래 "재시작 간 nonce 유일성 보장" 참조.)
 
 ### API 요약
 
@@ -76,6 +80,9 @@ byte[] past = AuditableRandom.GetBlockChaCha20(oldSeed, "user-123", tick);
 - `userId` 생략(빈 사용자) / `userId` 지정 — `userId`는 결과를 사용자에 바인딩한다.
   xxHash3(userId) 64비트를 쪼개 **상위 32비트는 nonce 뒤쪽 4바이트, 하위 32비트는 ChaCha20 초기 counter**로 쓴다
   (정확한 레이아웃은 [docs/AUDIT.md](https://github.com/rossheo/AuditableRandom/blob/main/docs/AUDIT.md) §2.2).
+  userId는 UTF-16 코드 단위 그대로 해싱되므로 감사 로그에 **정규화 없이 원본 그대로** 저장해야 한다.
+  짝이 맞지 않는 서로게이트가 든 userId는 저장 중 치환되어 재현이 깨지므로 생성 경로에서
+  `ArgumentException`으로 거부한다(재현 경로는 받아들인다).
 - `out Int64 tick` 생략 / 지정 — 감사 로그 저장용 tick을 받는다.
 
 ```csharp
@@ -145,6 +152,9 @@ AuditableRandom.Initialize(seed, resumeAfterTick: maxIssuedTick);
 > 거부된다. 정상 발급 tick은 프로세스 시작 시각에서 출발해 발급 1회당 64씩만 오르므로 그 상한에
 > 닿지 않는다 — 초과 값은 손상된 기록으로 본다(검사가 없으면 슬롯 카운터가 오버플로해 보장이
 > 조용히 무효화된다).
+>
+> `resumeAfterTick`은 같은 seed의 **순차** 재시작만 보호한다. 같은 seed로 **동시에** 도는 다른 프로세스와의
+> tick 겹침은 막지 못하므로, 동시에 실행되는 인스턴스에는 서로 다른 seed를 등록해야 한다.
 
 ### 주의
 

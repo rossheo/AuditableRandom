@@ -969,6 +969,70 @@ public class NullUserIdValidationTests
 }
 
 /// <summary>
+/// 생성 경로의 userId 서로게이트 검증. 짝 없는 서로게이트는 UTF-8 저장 시 U+FFFD로 치환되어 재현이 깨지므로
+/// 생성 경로는 tick 발급(과 초기화 검사) 이전에 거부한다. 재현 경로는 과거 로그 호환을 위해 받아들인다.
+/// Initialize() 없이 독립 실행된다.
+/// </summary>
+public class UserIdSurrogateValidationTests
+{
+	public static TheoryData<string> Malformed =>
+	[
+		"\uD800",            // high만
+		"\uDC00",            // low만
+		"a\uD800b",          // high 뒤에 일반 문자
+		"\uDC00\uD800",      // 순서가 뒤바뀐 쌍
+		"ok😀\uD83D", // 올바른 쌍 뒤에 남은 high
+	];
+
+	public static TheoryData<string> WellFormed =>
+	[
+		"",
+		"user-123",
+		"사용자",
+		"😀",      // 😀 (올바른 서로게이트 쌍)
+		"a😀b😀",
+	];
+
+	[Theory]
+	[MemberData(nameof(Malformed), DisableDiscoveryEnumeration = true)]
+	public void Malformed_IsRejected_OnGenerationPaths(string userId)
+	{
+		Assert.False(AuditableRandom.IsWellFormedUtf16(userId));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.NextUInt32(userId, out _));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.NextInt32(userId, 10, out _));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.NextDouble(userId, out _));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.Hits(userId, 1, 2, out _));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.GetBlockChaCha20(userId, new byte[64], out _));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.Fill(userId, new byte[16], out _));
+		// 스왑이 없는 원소 1개여도 null userId와 마찬가지로 즉시 거부한다.
+		Assert.Throws<ArgumentException>(() => AuditableRandom.Shuffle(userId, new Int32[1], out _));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.Shuffle(userId, new List<Int32> { 1 }, out _));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.Shuffle(userId, new Int32[1].AsSpan(), out _));
+	}
+
+	[Theory]
+	[MemberData(nameof(Malformed), DisableDiscoveryEnumeration = true)]
+	public void Malformed_IsAccepted_OnReplayPaths(string userId)
+	{
+		byte[] seed = new byte[32];
+		Assert.Equal(64, AuditableRandom.GetBlockChaCha20(seed, userId, 1L).Length);
+		AuditableRandom.Fill(seed, userId, 1L, new byte[100]);
+		AuditableRandom.Shuffle(seed, userId, 1L, new Int32[10]);
+	}
+
+	[Theory]
+	[MemberData(nameof(WellFormed))]
+	public void WellFormed_IsAccepted(string userId)
+	{
+		Assert.True(AuditableRandom.IsWellFormedUtf16(userId));
+		// 검증을 통과하면 다음 검사(초기화)로 넘어간다. 다른 테스트 클래스가 병렬로 Initialize할 수 있어
+		// 성공/InvalidOperationException 둘 다 허용하고, ArgumentException만 아니면 된다.
+		Exception? ex = Record.Exception(() => AuditableRandom.NextUInt32(userId, out _));
+		Assert.IsNotType<ArgumentException>(ex);
+	}
+}
+
+/// <summary>
 /// Initialize 인자 검증. 검증 실패는 1회 한정 초기화 기회를 소모하지 않아야 하므로
 /// (검증이 CAS보다 먼저 수행됨) 전역 초기화 여부와 무관하게 독립 실행된다.
 /// </summary>
@@ -1317,6 +1381,24 @@ public class ShuffleReproductionTests
 		Assert.Equal(viaArray, viaList);
 		Assert.Equal(viaArray, viaIList);
 		Assert.Equal(viaArray, viaSpan.ToArray());
+	}
+
+	[Fact]
+	public void CovariantArray_ShufflesViaIListPath_AndAgreesWithExactArray()
+	{
+		// string[]를 object[]/IList<object>로 넘기면 Span<object>를 만들 수 없다(ArrayTypeMismatchException).
+		// 예외 없이 IList 경로로 셔플되어야 하며, 순열은 정확한 타입의 배열과 같아야 한다.
+		byte[] seed = Seed();
+		string[] expected = Enumerable.Range(0, 300).Select(i => i.ToString()).ToArray();
+		object[] viaArray = Enumerable.Range(0, 300).Select(i => i.ToString()).ToArray();
+		IList<object> viaIList = Enumerable.Range(0, 300).Select(i => i.ToString()).ToArray();
+
+		AuditableRandom.Shuffle(seed, "u", 7L, expected);
+		AuditableRandom.Shuffle(seed, "u", 7L, viaArray);
+		AuditableRandom.Shuffle(seed, "u", 7L, viaIList);
+
+		Assert.Equal(expected, viaArray);
+		Assert.Equal(expected, viaIList);
 	}
 
 	[Fact]

@@ -15,7 +15,10 @@ namespace Witness;
 /// <remarks>
 /// 정수·부동소수 메서드는 공통 오버로드 규약을 따른다.
 /// <list type="bullet">
-/// <item><description>userId 생략 시 빈 사용자, 지정 시 결과를 해당 사용자에 바인딩한다(null이면 <see cref="ArgumentNullException"/>).</description></item>
+/// <item><description>userId 생략 시 빈 사용자, 지정 시 결과를 해당 사용자에 바인딩한다(null이면 <see cref="ArgumentNullException"/>).
+/// userId는 UTF-16 코드 단위 그대로 해싱되므로 감사 로그에 <b>정규화 없이 원본 그대로</b> 저장해야 한다.
+/// 짝이 맞지 않는 서로게이트가 든 userId는 저장 중 치환되어 재현이 깨지므로, 생성 경로에서
+/// <see cref="ArgumentException"/>으로 거부한다(재현 경로는 과거 로그 호환을 위해 받아들인다).</description></item>
 /// <item><description><c>out Int64 tick</c> 생략 시 tick을 버리고, 지정 시 감사 로그 저장용 tick을 받는다.</description></item>
 /// <item><description>정수 범위는 <c>[0, maxExclusive)</c> 또는 <c>[minInclusive, maxExclusive)</c>이며 모듈로 편향이 없다.</description></item>
 /// <item><description>잘못된 범위(max ≤ 0, min ≥ max 등)는 <see cref="ArgumentOutOfRangeException"/>을 던진다.</description></item>
@@ -32,6 +35,12 @@ namespace Witness;
 /// </list>
 /// 정적 메서드는 스레드 안전하다. tick 발급은 원자적이며, 전역 카운터 하나가 아니라 64개 슬롯
 /// 카운터로 분할되어 있어 스레드 수가 늘어도 경합이 커지지 않는다.
+/// <para>
+/// <b>동시에 실행되는 프로세스(인스턴스)마다 seed가 달라야 한다.</b> tick의 유일성은 한 프로세스 안에서만
+/// 보장된다. 같은 seed를 쓰는 두 프로세스가 비슷한 시각에 시작하면 같은 tick을 발급할 수 있고,
+/// 그러면 같은 userId의 추출이 같은 <c>(seed, nonce)</c>를 써서 keystream과 결과가 그대로 겹친다.
+/// <c>resumeAfterTick</c>은 같은 seed의 <b>순차</b> 재시작만 막을 뿐 동시 실행은 막지 못한다.
+/// </para>
 /// </remarks>
 // stackalloc 버퍼(블록 64B, nonce 12B)는 읽기 전에 항상 전부 덮어쓰므로 zero-init을 생략한다.
 [SkipLocalsInit]
@@ -166,6 +175,8 @@ public static class AuditableRandom
 	/// 최댓값을 기록해야 한다 — tick의 대소는 같은 스레드 안에서만 발급 순서와 일치하므로
 	/// 나중에 발급된 tick이 더 작을 수 있다.
 	/// 0이면 system clock 기준만 사용하며 재시작 간 유일성은 보장되지 않는다.
+	/// 이 값은 같은 seed의 순차 재시작만 보호한다. 같은 seed로 <b>동시에</b> 도는 다른 프로세스와의 tick 겹침은
+	/// 막지 못하므로, 동시에 실행되는 인스턴스에는 서로 다른 seed를 등록해야 한다.
 	/// </param>
 	/// <exception cref="ArgumentException">seed 길이가 32바이트가 아닌 경우</exception>
 	/// <exception cref="ArgumentOutOfRangeException">
@@ -693,19 +704,13 @@ public static class AuditableRandom
 	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
 	public static void Shuffle<T>(string userId, IList<T> list, out Int64 tick)
 	{
-		// 원소가 1개 이하라 스왑이 없어도 null 인자는 일관되게 즉시 거부한다.
-		ArgumentNullException.ThrowIfNull(userId);
+		// 원소가 1개 이하라 스왑이 없어도 잘못된 인자는 일관되게 즉시 거부한다.
+		ThrowIfInvalidUserId(userId);
 		ArgumentNullException.ThrowIfNull(list);
 
-		// List<T>/배열은 Span 경로로 보내 스왑마다 발생하는 인터페이스 가상 호출을 제거한다.
-		if (list is List<T> concreteList)
+		if (TryGetSpan(list, out Span<T> span))
 		{
-			Shuffle(userId, CollectionsMarshal.AsSpan(concreteList), out tick);
-			return;
-		}
-		if (list is T[] array)
-		{
-			Shuffle(userId, array.AsSpan(), out tick);
+			Shuffle(userId, span, out tick);
 			return;
 		}
 
@@ -736,8 +741,8 @@ public static class AuditableRandom
 	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
 	public static void Shuffle<T>(string userId, Span<T> span, out Int64 tick)
 	{
-		// 원소가 1개 이하라 스왑이 없어도 null userId는 일관되게 즉시 거부한다.
-		ArgumentNullException.ThrowIfNull(userId);
+		// 원소가 1개 이하라 스왑이 없어도 잘못된 userId는 일관되게 즉시 거부한다.
+		ThrowIfInvalidUserId(userId);
 		if (span.Length <= 1)
 		{
 			tick = 0;
@@ -766,7 +771,8 @@ public static class AuditableRandom
 	public static void Shuffle<T>(string userId, T[] array, out Int64 tick)
 	{
 		ArgumentNullException.ThrowIfNull(array);
-		Shuffle(userId, array.AsSpan(), out tick);
+		// 공변 배열(예: T=object에 string[])은 Span으로 만들 수 없으므로 IList 경로가 분기를 맡는다.
+		Shuffle(userId, (IList<T>)array, out tick);
 	}
 
 	/// <summary>
@@ -791,14 +797,9 @@ public static class AuditableRandom
 		ArgumentNullException.ThrowIfNull(list);
 		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 
-		if (list is List<T> concreteList)
+		if (TryGetSpan(list, out Span<T> span))
 		{
-			Shuffle(userId, tick, CollectionsMarshal.AsSpan(concreteList));
-			return;
-		}
-		if (list is T[] array)
-		{
-			Shuffle(userId, tick, array.AsSpan());
+			Shuffle(userId, tick, span);
 			return;
 		}
 
@@ -839,7 +840,7 @@ public static class AuditableRandom
 	public static void Shuffle<T>(string userId, Int64 tick, T[] array)
 	{
 		ArgumentNullException.ThrowIfNull(array);
-		Shuffle(userId, tick, array.AsSpan());
+		Shuffle(userId, tick, (IList<T>)array);
 	}
 
 	/// <summary>
@@ -862,14 +863,9 @@ public static class AuditableRandom
 		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfInvalidSeedLength(seed);
 
-		if (list is List<T> concreteList)
+		if (TryGetSpan(list, out Span<T> span))
 		{
-			Shuffle(seed, userId, tick, CollectionsMarshal.AsSpan(concreteList));
-			return;
-		}
-		if (list is T[] array)
-		{
-			Shuffle(seed, userId, tick, array.AsSpan());
+			Shuffle(seed, userId, tick, span);
 			return;
 		}
 
@@ -918,7 +914,29 @@ public static class AuditableRandom
 	public static void Shuffle<T>(byte[] seed, string userId, Int64 tick, T[] array)
 	{
 		ArgumentNullException.ThrowIfNull(array);
-		Shuffle(seed, userId, tick, array.AsSpan());
+		Shuffle(seed, userId, tick, (IList<T>)array);
+	}
+
+	/// <summary>
+	/// List·배열이면 내부 저장소를 Span으로 꺼내, 스왑마다 발생하는 인터페이스 가상 호출을 없앤다.
+	/// 배열은 실제 타입이 정확히 <c>T[]</c>일 때만 꺼낸다. 공변 배열(예: <c>T</c>=object에 string[])은
+	/// <see cref="Span{T}"/> 생성자가 <see cref="ArrayTypeMismatchException"/>을 던지므로
+	/// false를 돌려 IList 경로로 셔플하게 한다. 배열 안의 원소끼리 맞바꾸므로 IList 경로의 쓰기는 항상 성공한다.
+	/// </summary>
+	private static bool TryGetSpan<T>(IList<T> list, out Span<T> span)
+	{
+		if (list is List<T> concreteList)
+		{
+			span = CollectionsMarshal.AsSpan(concreteList);
+			return true;
+		}
+		if (list is T[] array && array.GetType() == typeof(T[]))
+		{
+			span = array;
+			return true;
+		}
+		span = default;
+		return false;
 	}
 
 	/// <summary>
@@ -1262,14 +1280,56 @@ public static class AuditableRandom
 	}
 
 	/// <summary>
-	/// tick을 발급하는 경로의 사전 검사. userId null을 tick 발급보다 먼저 거부해,
+	/// tick을 발급하는 경로의 사전 검사. 잘못된 userId를 tick 발급보다 먼저 거부해,
 	/// 실패할 호출이 프로세스 전역에서 유일한 tick을 소모하지 않게 한다.
 	/// (검증을 <see cref="WriteUserIdHash"/>에만 맡기면 tick 발급 뒤에 던지게 된다.)
 	/// </summary>
 	private static void ThrowIfNotReady(string userId)
 	{
-		ArgumentNullException.ThrowIfNull(userId);
+		ThrowIfInvalidUserId(userId);
 		ThrowIfNotInitialized();
+	}
+
+	/// <summary>
+	/// 생성(tick 발급) 경로의 userId 검사. null과, 짝이 맞지 않는 서로게이트가 든 문자열을 거부한다.
+	/// </summary>
+	/// <remarks>
+	/// userId는 UTF-16 메모리 표현 그대로 해싱된다(docs/AUDIT.md §2.1). 짝 없는 서로게이트는 UTF-8 등으로
+	/// 저장·전송되는 순간 U+FFFD로 치환되어, 감사 로그에서 읽어 온 userId로는 원래 해시가 나오지 않는다.
+	/// 재현이 조용히 깨지는 값을 생성 시점에 막는 것이다.
+	/// 재현 경로는 검사하지 않는다 — 이 검사 이전에 발급·기록된 로그도 그대로 재현할 수 있어야 하기 때문이다.
+	/// </remarks>
+	private static void ThrowIfInvalidUserId(string userId)
+	{
+		ArgumentNullException.ThrowIfNull(userId);
+		if (!IsWellFormedUtf16(userId))
+		{
+			throw new ArgumentException(
+				"userId에 짝이 맞지 않는 서로게이트가 있습니다. 저장·전송 중 문자가 치환되어 감사 재현이 깨지므로 거부합니다.",
+				nameof(userId));
+		}
+	}
+
+	/// <summary>
+	/// 짝이 맞지 않는 서로게이트가 없으면 true. 대부분의 userId는 서로게이트가 아예 없으므로
+	/// 벡터화된 범위 탐색 한 번으로 끝나고, 서로게이트를 만난 뒤부터만 문자 단위로 검사한다.
+	/// </summary>
+	internal static bool IsWellFormedUtf16(ReadOnlySpan<char> value)
+	{
+		Int32 i = value.IndexOfAnyInRange('\uD800', '\uDFFF');
+		if (i < 0)
+			return true;
+
+		for (; i < value.Length; i++)
+		{
+			char c = value[i];
+			if (!char.IsSurrogate(c))
+				continue;
+			if (!char.IsHighSurrogate(c) || i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1]))
+				return false;
+			i++;   // 짝을 이룬 low surrogate를 건너뛴다.
+		}
+		return true;
 	}
 
 	private static void ThrowIfInvalidSeedLength(ReadOnlySpan<byte> seed)
@@ -1413,6 +1473,7 @@ public static class AuditableRandom
 	/// 보안은 비밀 seed에 의존하므로 여기서는 암호 해시가 필요 없다(분포만 양호하면 충분).
 	/// 성능을 위해 UTF-8 인코딩 없이 문자열의 UTF-16 바이트를 그대로 해싱한다.
 	/// (출력이 리틀엔디안 환경에 묶이지만 .NET 실행 환경은 사실상 모두 LE다.)
+	/// 정규화하지 않으므로 코드 단위가 하나라도 다르면(NFC/NFD 차이 포함) 다른 해시가 된다.
 	/// 빈 userId는 사전 계산값을 재사용한다.
 	/// </summary>
 	private static UInt32 WriteUserIdHash(string userId, Span<byte> nonceTail)
