@@ -78,6 +78,17 @@ internal static class Rfc8439Reference
 	}
 }
 
+/// <summary>counter 랩 경계를 공개 API로 검증하기 위한 픽스처.</summary>
+internal static class CounterWrapFixture
+{
+	/// <summary>
+	/// xxHash3(UTF-16) 하위 32비트가 <c>0xFFFFFFF5</c>라, 시작 counter에서 11블록 뒤에 2^32 랩이 일어난다.
+	/// 하위 32비트는 해시에 의해 정해지므로 원하는 값을 직접 넣을 수 없어, 오프라인 탐색으로 찾은 값이다
+	/// (<c>"counter-wrap-" + i</c> 중 하위 32비트 ≥ <c>0xFFFFFFF0</c>인 첫 i).
+	/// </summary>
+	public const string UserId = "counter-wrap-5659844511";
+}
+
 /// <summary>
 /// SIMD 구현이 RFC 8439와 어긋나지 않는지 스칼라 참조 구현과 차등 비교한다.
 /// 공개된 KAT 하나(§2.3.2)는 특정 (key, nonce, counter) 한 점만 고정하므로,
@@ -217,6 +228,41 @@ public class ChaCha20ReferenceTests
 		Assert.Equal(
 			Convert.ToHexString(Rfc8439Reference.Keystream(seed, nonce, counter, Length)),
 			Convert.ToHexString(actual));
+	}
+
+	/// <summary>
+	/// 시작 counter가 2^32 직전인 userId로, 멀티블록 keystream이 counter 랩을 건널 때의 동작을 고정한다
+	/// (AUDIT.md §2.4). 랩하면 <b>같은 nonce</b>로 counter 0부터 이어지며, nonce로 올림하지 않는다.
+	/// 외부 라이브러리 중에는 올림하거나 예외를 던지는 것이 있어, 이 동작이 바뀌면 감사 재현 안내가 틀려진다.
+	/// </summary>
+	[Fact]
+	public void Fill_CrossingCounterWrap_ContinuesAtZeroWithSameNonce()
+	{
+		byte[] seed = new byte[32];
+		RandomNumberGenerator.Fill(seed);
+		const Int64 Tick = 0x0123456789ABCDEFL;
+		string userId = CounterWrapFixture.UserId;
+
+		UInt64 hash = XxHash3.HashToUInt64(MemoryMarshal.AsBytes(userId.AsSpan()));
+		UInt32 counter = (UInt32)hash;
+		Int32 blocksBeforeWrap = (Int32)(0x1_0000_0000UL - counter);
+		Assert.InRange(blocksBeforeWrap, 1, 16); // 픽스처 전제: 아래 길이 안에서 반드시 랩한다.
+
+		byte[] nonce = new byte[12];
+		BinaryPrimitives.WriteInt64BigEndian(nonce.AsSpan(0, 8), Tick);
+		BinaryPrimitives.WriteUInt32BigEndian(nonce.AsSpan(8, 4), (UInt32)(hash >> 32));
+
+		const Int32 Length = 64 * 24 + 23;
+		byte[] actual = new byte[Length];
+		AuditableRandom.Fill(seed, userId, Tick, actual);
+
+		Assert.Equal(
+			Convert.ToHexString(Rfc8439Reference.Keystream(seed, nonce, counter, Length)),
+			Convert.ToHexString(actual));
+		// 랩 직후 블록이 (같은 nonce, counter 0)의 블록임을 명시적으로 못박는다.
+		Assert.Equal(
+			Convert.ToHexString(Rfc8439Reference.Block(seed, nonce, 0)),
+			Convert.ToHexString(actual.AsSpan(blocksBeforeWrap * 64, 64)));
 	}
 
 	/// <summary>단일 블록 경로(GetBlockChaCha20)의 nonce·counter 유도도 같은 방식으로 고정한다.</summary>

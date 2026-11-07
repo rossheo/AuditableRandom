@@ -97,6 +97,24 @@ output[64..128) = ChaCha20_Block(seed, nonce, counter + 1)
 마지막 블록은 필요한 길이만큼만 잘라 쓴다. 따라서 생성 당시보다 짧은 길이로 재현하면 동일한 접두(prefix)를 얻는다.
 라이브러리로는 `AuditableRandom.Fill(seed, userId, tick, destination)`을 호출한다.
 
+**counter는 32비트로 랩한다.** `counter + k`는 2³²를 법으로 계산하며, 2³² − 1 다음 블록은 **같은 nonce로
+counter 0**이다. nonce로 올림(carry)하지 않는다. 한 번의 호출이 쓰는 블록 수는 2³²보다 훨씬 적으므로
+랩을 건너도 블록끼리 겹치지 않는다.
+
+> **다른 ChaCha20 라이브러리로 재현할 때: 랩을 건너는 호출은 둘로 나눠야 한다.**
+> 시작 counter가 userId 해시에서 오므로, 블록을 B개 쓰는 호출은 약 (B − 1) / 2³²의 확률로 랩을 건넌다
+> (예: 1 MiB `Fill`은 약 4 × 10⁻⁶). 이때 주요 라이브러리는 이 명세와 다르게 동작한다.
+>
+> | 라이브러리 | counter가 2³²를 넘을 때 |
+> |---|---|
+> | Go `x/crypto/chacha20` | `panic("chacha20: counter overflow")` |
+> | OpenSSL `EVP_chacha20`(Python `cryptography` 포함) | nonce 첫 워드(`counter[1]`)로 올림 → 다른 keystream |
+> | libsodium(참조 구현) | nonce 첫 워드(`j13`)로 올림 → 다른 keystream |
+>
+> 따라서 `counter + (블록 수) > 2³²`이면 ① 시작 counter부터 counter 2³² − 1까지, ② 같은 nonce로
+> counter 0부터 나머지를 각각 생성해 이어 붙인다. 이 라이브러리의 `Fill`·`GetBlockChaCha20`로 재현할 때는
+> 신경 쓸 필요가 없다.
+
 ## 3. 값 유도 (Lemire)
 
 블록에서 최종 값을 만드는 규칙. **저장된 tick의 블록에는 항상 수락되는 워드가 존재한다**
@@ -168,7 +186,7 @@ static int Reproduce(byte[] seed, string userId, long tick, uint max)
 ```
 nonce[0..8)  = tick (Int64, big-endian)
 nonce[8..12) = hash64(userId)의 상위 32비트 (big-endian)
-counter_k    = hash64(userId)의 하위 32비트 + k     // k = 0, 1, 2, ... (32비트 랩)
+counter_k    = hash64(userId)의 하위 32비트 + k     // k = 0, 1, 2, ... (32비트 랩, §2.4 참조)
 block_k      = ChaCha20_Block(seed, nonce, counter_k)
 ```
 

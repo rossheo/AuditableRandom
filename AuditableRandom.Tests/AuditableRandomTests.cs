@@ -600,6 +600,24 @@ public class InitializeTests
 		AuditableRandom.Shuffle("audit-shuffle", new Int32[1], out Int64 emptyTick);
 		Assert.Equal(0L, emptyTick);
 
+		// 읽기 전용 IList는 tick을 발급하기 전에 NotSupportedException으로 실패해야 한다.
+		// resume이 10년 뒤라 시각 기준값이 슬롯 카운터를 따라잡지 못하므로, 같은 스레드(같은 슬롯)의 다음 tick은
+		// 정확히 직전 tick + 64다. 사이에 실패한 셔플이 tick을 소비했다면 +128 이상이 된다.
+		AuditableRandom.NextUInt32("ro-probe", out Int64 beforeReadOnly);
+		IList<Int32> readOnly = Enumerable.Range(0, 10).ToList().AsReadOnly();
+		Assert.Throws<NotSupportedException>(() => AuditableRandom.Shuffle("ro-probe", readOnly, out _));
+		Assert.Equal(Enumerable.Range(0, 10), readOnly); // 내용도 그대로다.
+		AuditableRandom.NextUInt32("ro-probe", out Int64 afterReadOnly);
+		Assert.Equal(beforeReadOnly + 64, afterReadOnly);
+
+		// 배열·ArraySegment는 IList.IsReadOnly가 true지만 쓰기는 되므로 거부되지 않아야 한다.
+		IList<Int32> segment = new ArraySegment<Int32>(Enumerable.Range(0, 100).ToArray());
+		AuditableRandom.Shuffle("ro-probe", segment, out _);
+		Assert.Equal(Enumerable.Range(0, 100), segment.OrderBy(x => x));
+		IList<object> covariant = Enumerable.Range(0, 100).Select(i => i.ToString()).ToArray();
+		AuditableRandom.Shuffle("ro-probe", covariant, out _);
+		Assert.Equal(100, covariant.Distinct().Count());
+
 		// Fill 라운드트립: 전역 경로로 생성한 임의 길이 keystream을
 		// (seed, userId, tick)만으로 동일하게 재현한다(멀티블록 + 64바이트 미만 꼬리 포함).
 		byte[] fillOut = new byte[150];
@@ -1331,6 +1349,19 @@ public class ShuffleReproductionTests
 
 		Assert.Equal(ReproducePerSpec(seed, "spec-user", 424242L, n), actual);
 		Assert.Equal(Enumerable.Range(0, n), actual.OrderBy(x => x)); // 유효 순열
+	}
+
+	[Fact]
+	public void CounterWrap_MatchesAuditSpec()
+	{
+		// 시작 counter가 2^32 직전이라 n=2000(약 125블록)이면 셔플 도중 counter가 랩한다.
+		// ShuffleStream의 랩이 Fill(§2.4)과 같은 규칙(같은 nonce, counter 0부터)인지 확인한다.
+		const Int32 N = 2000;
+		byte[] seed = Seed();
+		Int32[] actual = Enumerable.Range(0, N).ToArray();
+		AuditableRandom.Shuffle(seed, CounterWrapFixture.UserId, 424242L, actual);
+
+		Assert.Equal(ReproducePerSpec(seed, CounterWrapFixture.UserId, 424242L, N), actual);
 	}
 
 	[Fact]

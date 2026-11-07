@@ -239,11 +239,13 @@ public static class AuditableRandom
 		NextInt32(string.Empty, minInclusive, maxExclusive, out tick);
 
 	/// <summary>userId에 바인딩해 <c>[0, maxExclusive)</c> 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int32 NextInt32(string userId, Int32 maxExclusive) =>
 		NextInt32(userId, maxExclusive, out _);
 
 	/// <summary>userId에 바인딩해 <c>[0, maxExclusive)</c> 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="maxExclusive"/>가 0 이하인 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int32 NextInt32(string userId, Int32 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxExclusive);
@@ -251,11 +253,13 @@ public static class AuditableRandom
 	}
 
 	/// <summary>userId에 바인딩해 <c>[minInclusive, maxExclusive)</c> 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int32 NextInt32(string userId, Int32 minInclusive, Int32 maxExclusive) =>
 		NextInt32(userId, minInclusive, maxExclusive, out _);
 
 	/// <summary>userId에 바인딩해 <c>[minInclusive, maxExclusive)</c> 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="minInclusive"/>가 <paramref name="maxExclusive"/> 이상인 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int32 NextInt32(string userId, Int32 minInclusive, Int32 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(minInclusive, maxExclusive);
@@ -281,6 +285,7 @@ public static class AuditableRandom
 		NextInt32(string.Empty, out tick);
 
 	/// <summary>userId에 바인딩해 전체 범위 <c>[Int32.MinValue, Int32.MaxValue]</c> 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int32 NextInt32(string userId) =>
 		NextInt32(userId, out _);
 
@@ -288,6 +293,7 @@ public static class AuditableRandom
 	/// userId에 바인딩해 전체 범위 <c>[Int32.MinValue, Int32.MaxValue]</c> 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.
 	/// 전 범위 <see cref="NextUInt32(string, out Int64)"/>의 비트 패턴을 부호 있는 정수로 그대로 재해석한다(2의 보수, 무편향).
 	/// </summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int32 NextInt32(string userId, out Int64 tick) =>
 		unchecked((Int32)NextUInt32(userId, out tick));
 
@@ -307,6 +313,7 @@ public static class AuditableRandom
 		NextInt64(string.Empty, out tick);
 
 	/// <summary>userId에 바인딩해 전체 범위 <c>[Int64.MinValue, Int64.MaxValue]</c> 64비트 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int64 NextInt64(string userId) =>
 		NextInt64(userId, out _);
 
@@ -314,6 +321,7 @@ public static class AuditableRandom
 	/// userId에 바인딩해 전체 범위 <c>[Int64.MinValue, Int64.MaxValue]</c> 64비트 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.
 	/// 전 범위 <see cref="NextUInt64(string, out Int64)"/>의 비트 패턴을 부호 있는 정수로 그대로 재해석한다(2의 보수, 무편향).
 	/// </summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int64 NextInt64(string userId, out Int64 tick) =>
 		unchecked((Int64)NextUInt64(userId, out tick));
 
@@ -334,11 +342,13 @@ public static class AuditableRandom
 		NextInt64(string.Empty, minInclusive, maxExclusive, out tick);
 
 	/// <summary>userId에 바인딩해 <c>[0, maxExclusive)</c> 64비트 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int64 NextInt64(string userId, Int64 maxExclusive) =>
 		NextInt64(userId, maxExclusive, out _);
 
 	/// <summary>userId에 바인딩해 <c>[0, maxExclusive)</c> 64비트 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="maxExclusive"/>가 0 이하인 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int64 NextInt64(string userId, Int64 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxExclusive);
@@ -346,11 +356,13 @@ public static class AuditableRandom
 	}
 
 	/// <summary>userId에 바인딩해 <c>[minInclusive, maxExclusive)</c> 64비트 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int64 NextInt64(string userId, Int64 minInclusive, Int64 maxExclusive) =>
 		NextInt64(userId, minInclusive, maxExclusive, out _);
 
 	/// <summary>userId에 바인딩해 <c>[minInclusive, maxExclusive)</c> 64비트 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="minInclusive"/>가 <paramref name="maxExclusive"/> 이상인 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static Int64 NextInt64(string userId, Int64 minInclusive, Int64 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(minInclusive, maxExclusive);
@@ -369,6 +381,7 @@ public static class AuditableRandom
 		NextUInt32(string.Empty, out tick);
 
 	/// <summary>userId에 바인딩해 전체 범위 <c>[0, 2^32-1]</c> 부호 없는 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt32 NextUInt32(string userId) =>
 		NextUInt32(userId, out _);
 
@@ -376,6 +389,7 @@ public static class AuditableRandom
 	/// userId에 바인딩해 전체 범위 <c>[0, 2^32-1]</c> 부호 없는 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.
 	/// 범위가 2^32 전체라 거부표본추출 없이 한 블록의 앞 4바이트를 big-endian으로 읽어 그대로 반환한다.
 	/// </summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt32 NextUInt32(string userId, out Int64 tick)
 	{
 		ThrowIfNotReady(userId);
@@ -402,6 +416,7 @@ public static class AuditableRandom
 		NextUInt32(string.Empty, minInclusive, maxExclusive, out tick);
 
 	/// <summary>userId에 바인딩해 <c>[0, maxExclusive)</c> 부호 없는 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt32 NextUInt32(string userId, UInt32 maxExclusive) =>
 		NextUInt32(userId, maxExclusive, out _);
 
@@ -411,6 +426,7 @@ public static class AuditableRandom
 	/// 한 블록의 모든 워드가 거부되면 새 블록(새 틱)으로 재시도한다.
 	/// </summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="maxExclusive"/>가 0인 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt32 NextUInt32(string userId, UInt32 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfZero(maxExclusive);
@@ -430,11 +446,13 @@ public static class AuditableRandom
 	}
 
 	/// <summary>userId에 바인딩해 <c>[minInclusive, maxExclusive)</c> 부호 없는 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt32 NextUInt32(string userId, UInt32 minInclusive, UInt32 maxExclusive) =>
 		NextUInt32(userId, minInclusive, maxExclusive, out _);
 
 	/// <summary>userId에 바인딩해 <c>[minInclusive, maxExclusive)</c> 부호 없는 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="minInclusive"/>가 <paramref name="maxExclusive"/> 이상인 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt32 NextUInt32(string userId, UInt32 minInclusive, UInt32 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(minInclusive, maxExclusive);
@@ -453,6 +471,7 @@ public static class AuditableRandom
 		NextUInt64(string.Empty, out tick);
 
 	/// <summary>userId에 바인딩해 전체 범위 <c>[0, 2^64-1]</c> 부호 없는 64비트 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt64 NextUInt64(string userId) =>
 		NextUInt64(userId, out _);
 
@@ -460,6 +479,7 @@ public static class AuditableRandom
 	/// userId에 바인딩해 전체 범위 <c>[0, 2^64-1]</c> 부호 없는 64비트 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.
 	/// 범위가 2^64 전체라 거부표본추출 없이 한 블록의 앞 8바이트를 big-endian으로 읽어 그대로 반환한다.
 	/// </summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt64 NextUInt64(string userId, out Int64 tick)
 	{
 		ThrowIfNotReady(userId);
@@ -486,6 +506,7 @@ public static class AuditableRandom
 		NextUInt64(string.Empty, minInclusive, maxExclusive, out tick);
 
 	/// <summary>userId에 바인딩해 <c>[0, maxExclusive)</c> 부호 없는 64비트 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt64 NextUInt64(string userId, UInt64 maxExclusive) =>
 		NextUInt64(userId, maxExclusive, out _);
 
@@ -495,6 +516,7 @@ public static class AuditableRandom
 	/// 한 블록의 모든 워드가 거부되면 새 블록(새 틱)으로 재시도한다.
 	/// </summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="maxExclusive"/>가 0인 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt64 NextUInt64(string userId, UInt64 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfZero(maxExclusive);
@@ -514,11 +536,13 @@ public static class AuditableRandom
 	}
 
 	/// <summary>userId에 바인딩해 <c>[minInclusive, maxExclusive)</c> 부호 없는 64비트 정수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt64 NextUInt64(string userId, UInt64 minInclusive, UInt64 maxExclusive) =>
 		NextUInt64(userId, minInclusive, maxExclusive, out _);
 
 	/// <summary>userId에 바인딩해 <c>[minInclusive, maxExclusive)</c> 부호 없는 64비트 정수를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="minInclusive"/>가 <paramref name="maxExclusive"/> 이상인 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static UInt64 NextUInt64(string userId, UInt64 minInclusive, UInt64 maxExclusive, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(minInclusive, maxExclusive);
@@ -537,10 +561,12 @@ public static class AuditableRandom
 		NextDouble(string.Empty, out tick);
 
 	/// <summary>userId에 바인딩해 <c>[0, 1)</c> 배정밀도 실수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static double NextDouble(string userId) =>
 		NextDouble(userId, out _);
 
 	/// <summary>userId에 바인딩해 <c>[0, 1)</c> 배정밀도 실수(53비트 해상도)를 뽑고 감사용 <paramref name="tick"/>을 받는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static double NextDouble(string userId, out Int64 tick)
 	{
 		ThrowIfNotReady(userId);
@@ -560,6 +586,7 @@ public static class AuditableRandom
 		NextSingle(string.Empty, out tick);
 
 	/// <summary>userId에 바인딩해 <c>[0, 1)</c> 단정밀도 실수를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static float NextSingle(string userId) =>
 		NextSingle(userId, out _);
 
@@ -581,6 +608,7 @@ public static class AuditableRandom
 	/// 유도식은 <c>docs/AUDIT.md</c>가 고정한 재현 명세의 일부이므로 바꾸면 감사 재현이 깨진다.
 	/// </para>
 	/// </remarks>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static float NextSingle(string userId, out Int64 tick)
 	{
 		ThrowIfNotReady(userId);
@@ -600,6 +628,7 @@ public static class AuditableRandom
 		Hits(string.Empty, numerator, denominator, out tick);
 
 	/// <summary>userId에 바인딩해 확률 <c>numerator/denominator</c>로 명중(당첨) 여부를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static bool Hits(string userId, Int32 numerator, Int32 denominator) =>
 		Hits(userId, numerator, denominator, out _);
 
@@ -612,6 +641,7 @@ public static class AuditableRandom
 	/// <paramref name="denominator"/>가 0 이하, <paramref name="numerator"/>가 음수,
 	/// 또는 <paramref name="numerator"/>가 <paramref name="denominator"/>를 초과하는 경우
 	/// </exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static bool Hits(string userId, Int32 numerator, Int32 denominator, out Int64 tick)
 	{
 		ArgumentOutOfRangeException.ThrowIfNegativeOrZero(denominator);
@@ -631,6 +661,7 @@ public static class AuditableRandom
 		Hits(string.Empty, probability, out tick);
 
 	/// <summary>userId에 바인딩해 확률 <paramref name="probability"/>(<c>[0, 1]</c>)로 명중(당첨) 여부를 뽑는다.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static bool Hits(string userId, double probability) =>
 		Hits(userId, probability, out _);
 
@@ -642,6 +673,7 @@ public static class AuditableRandom
 	/// <see cref="Hits(string, Int32, Int32, out Int64)"/>(numerator/denominator) 오버로드를 쓴다.
 	/// </summary>
 	/// <exception cref="ArgumentOutOfRangeException"><paramref name="probability"/>가 NaN이거나 <c>[0, 1]</c> 범위를 벗어난 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static bool Hits(string userId, double probability, out Int64 tick)
 	{
 		// 한 번의 범위 비교로 NaN(모든 비교가 거짓)·음수·1 초과를 함께 거부한다.
@@ -680,6 +712,7 @@ public static class AuditableRandom
 		Shuffle(string.Empty, array, out tick);
 
 	/// <summary>userId에 바인딩해 셔플한다. <see cref="Shuffle{T}(string, IList{T}, out Int64)"/> 참조.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static void Shuffle<T>(string userId, IList<T> list) =>
 		Shuffle(userId, list, out _);
 
@@ -702,6 +735,10 @@ public static class AuditableRandom
 	/// <param name="tick">셔플 전체에 사용된 고유 틱 — Audit Log 저장용. 스왑이 없었으면 <c>0</c></param>
 	/// <exception cref="ArgumentNullException"><paramref name="userId"/> 또는 <paramref name="list"/>가 null인 경우</exception>
 	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
+	/// <exception cref="NotSupportedException">
+	/// 스왑이 필요한데 <paramref name="list"/>가 쓰기를 지원하지 않는 경우(예: ReadOnlyCollection). tick을 발급하기 전에 던진다.
+	/// </exception>
 	public static void Shuffle<T>(string userId, IList<T> list, out Int64 tick)
 	{
 		// 원소가 1개 이하라 스왑이 없어도 잘못된 인자는 일관되게 즉시 거부한다.
@@ -721,11 +758,18 @@ public static class AuditableRandom
 		}
 
 		ThrowIfNotInitialized();
+		// 읽기 전용 컬렉션(ReadOnlyCollection, ImmutableArray 등)은 첫 스왑의 쓰기에서 NotSupportedException을
+		// 던지는데, 그때는 이미 tick을 소비한 뒤다. 값이 바뀌지 않는 자기 대입으로 tick 발급 전에 실패시킨다.
+		// (ObservableCollection 등 변경 알림을 내는 컬렉션은 Replace 알림을 한 번 더 받는다. 셔플 자체가 쓰기를
+		//  여러 번 하므로 관찰 가능한 차이는 그뿐이다.)
+		// IsReadOnly로는 판별할 수 없다 — 배열과 ArraySegment<T>도 (크기가 고정이라) true를 돌려주지만 쓰기는 된다.
+		list[0] = list[0];
 		tick = GetUniqueExecutionTicks();
 		ShuffleCore(_keyVecLow, _keyVecHigh, userId, tick, list);
 	}
 
 	/// <summary>userId에 바인딩해 셔플한다. <see cref="Shuffle{T}(string, Span{T}, out Int64)"/> 참조.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static void Shuffle<T>(string userId, Span<T> span) =>
 		Shuffle(userId, span, out _);
 
@@ -739,6 +783,7 @@ public static class AuditableRandom
 	/// <param name="tick">셔플 전체에 사용된 고유 틱 — Audit Log 저장용. 스왑이 없었으면 <c>0</c></param>
 	/// <exception cref="ArgumentNullException"><paramref name="userId"/>가 null인 경우</exception>
 	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static void Shuffle<T>(string userId, Span<T> span, out Int64 tick)
 	{
 		// 원소가 1개 이하라 스왑이 없어도 잘못된 userId는 일관되게 즉시 거부한다.
@@ -755,6 +800,7 @@ public static class AuditableRandom
 	}
 
 	/// <summary>userId에 바인딩해 셔플한다. <see cref="Shuffle{T}(string, T[], out Int64)"/> 참조.</summary>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static void Shuffle<T>(string userId, T[] array) =>
 		Shuffle(userId, array, out _);
 
@@ -768,6 +814,7 @@ public static class AuditableRandom
 	/// <param name="tick">셔플 전체에 사용된 고유 틱 — Audit Log 저장용. 스왑이 없었으면 <c>0</c></param>
 	/// <exception cref="ArgumentNullException"><paramref name="userId"/> 또는 <paramref name="array"/>가 null인 경우</exception>
 	/// <exception cref="InvalidOperationException">스왑이 필요한데 Initialize()가 호출되지 않은 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static void Shuffle<T>(string userId, T[] array, out Int64 tick)
 	{
 		ArgumentNullException.ThrowIfNull(array);
@@ -1064,6 +1111,7 @@ public static class AuditableRandom
 	/// <param name="userId">결과를 바인딩할 사용자 식별 문자열(빈 문자열이면 빈 사용자)</param>
 	/// <param name="tick">생성에 사용된 고유 틱 — Audit Log 저장용</param>
 	/// <exception cref="InvalidOperationException">Initialize()가 호출되지 않은 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static byte[] GetBlockChaCha20(string userId, out Int64 tick)
 	{
 		// 64바이트 전부 keystream으로 덮어쓰므로 zero-init을 생략한다.
@@ -1081,6 +1129,7 @@ public static class AuditableRandom
 	/// <param name="tick">생성에 사용된 고유 틱 — Audit Log 저장용</param>
 	/// <exception cref="ArgumentException">destination이 64바이트 미만인 경우</exception>
 	/// <exception cref="InvalidOperationException">Initialize()가 호출되지 않은 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static void GetBlockChaCha20(string userId, Span<byte> destination, out Int64 tick)
 	{
 		ThrowIfBlockBufferTooSmall(destination);
@@ -1175,6 +1224,7 @@ public static class AuditableRandom
 	/// <param name="destination">출력 버퍼(길이 제한 없음)</param>
 	/// <param name="tick">생성에 사용된 고유 틱 — Audit Log 저장용</param>
 	/// <exception cref="InvalidOperationException">Initialize()가 호출되지 않은 경우</exception>
+	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static void Fill(string userId, Span<byte> destination, out Int64 tick)
 	{
 		ThrowIfNotReady(userId);
