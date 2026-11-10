@@ -167,6 +167,8 @@ AuditableRandom.Initialize(seed, resumeAfterTick: maxIssuedTick);
   Fisher-Yates는 **시작 배열에 순열을 적용**하는 것이라 원소를 생성 당시와 같은 순서로 넣어야 한다.
   재현 규격은 [docs/AUDIT.md](https://github.com/rossheo/AuditableRandom/blob/main/docs/AUDIT.md) §4 참조.
   원소가 1개 이하면 스왑이 없어 tick을 발급하지 않고 `0`을 돌려준다(발급된 tick은 항상 양수다).
+- **빈 버퍼 `Fill`도 tick을 발급하지 않는다**: 만들 keystream이 없으므로 `Shuffle`의 no-op과 같은 규칙으로
+  `out tick`이 `0`이 된다.
 
 ### 보안
 

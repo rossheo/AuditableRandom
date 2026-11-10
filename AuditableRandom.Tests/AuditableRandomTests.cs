@@ -984,6 +984,30 @@ public class NullUserIdValidationTests
 		Assert.Throws<ArgumentNullException>(() => AuditableRandom.GetBlockChaCha20(null!, new byte[64], out _));
 		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Fill(null!, new byte[16], out _));
 	}
+
+	[Fact]
+	public void NullUserId_ThrowsArgumentNull_OnReplayPaths_BeforeInitializationCheck()
+	{
+		// 재현 경로도 인자 검증이 초기화 검사보다 먼저다. 전역 seed 경로는 Initialize 여부와 무관하게
+		// InvalidOperationException이 아닌 ArgumentNullException이어야 한다.
+		byte[] seed = new byte[32];
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.GetBlockChaCha20(null!, 1L));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.GetBlockChaCha20(null!, 1L, new byte[64]));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Fill(null!, 1L, new byte[16]));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.GetBlockChaCha20(seed, null!, 1L));
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Fill(seed, null!, 1L, new byte[16]));
+	}
+
+	[Fact]
+	public void Fill_EmptyDestination_IssuesNoTick_ButStillValidatesUserId()
+	{
+		// 만들 keystream이 없으면 Shuffle의 no-op과 같은 규칙: 초기화 없이도 성공하고 tick은 0(미발급)이다.
+		AuditableRandom.Fill("u", Span<byte>.Empty, out Int64 tick);
+		Assert.Equal(0L, tick);
+		// 인자 검증은 버퍼 길이와 무관하게 한다.
+		Assert.Throws<ArgumentNullException>(() => AuditableRandom.Fill(null!, Span<byte>.Empty, out _));
+		Assert.Throws<ArgumentException>(() => AuditableRandom.Fill("\uD800", Span<byte>.Empty, out _));
+	}
 }
 
 /// <summary>

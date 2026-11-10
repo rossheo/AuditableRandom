@@ -1166,13 +1166,17 @@ public static class AuditableRandom
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
 	/// <param name="destination">최소 64바이트 출력 버퍼</param>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/>가 null인 경우</exception>
 	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우(생성 경로는 음수 tick을 발급하지 않으므로 손상된 감사 로그)</exception>
 	/// <exception cref="ArgumentException">destination이 64바이트 미만인 경우</exception>
 	/// <exception cref="InvalidOperationException">Initialize()가 호출되지 않은 경우</exception>
 	public static void GetBlockChaCha20(string userId, Int64 tick, Span<byte> destination)
 	{
+		// 인자 검증을 초기화 검사보다 먼저 한다(생성 경로와 같은 순서).
+		ArgumentNullException.ThrowIfNull(userId);
 		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfBlockBufferTooSmall(destination);
+		ThrowIfNotInitialized();
 		FillBlock(userId, tick, destination);
 	}
 
@@ -1202,12 +1206,13 @@ public static class AuditableRandom
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
 	/// <param name="destination">최소 64바이트 출력 버퍼</param>
-	/// <exception cref="ArgumentNullException">seed가 null인 경우</exception>
+	/// <exception cref="ArgumentNullException">seed 또는 userId가 null인 경우</exception>
 	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우(생성 경로는 음수 tick을 발급하지 않으므로 손상된 감사 로그)</exception>
 	/// <exception cref="ArgumentException">seed가 32바이트가 아니거나 destination이 64바이트 미만인 경우</exception>
 	public static void GetBlockChaCha20(byte[] seed, string userId, Int64 tick, Span<byte> destination)
 	{
 		ArgumentNullException.ThrowIfNull(seed);
+		ArgumentNullException.ThrowIfNull(userId);
 		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfInvalidSeedLength(seed);
 		ThrowIfBlockBufferTooSmall(destination);
@@ -1220,16 +1225,29 @@ public static class AuditableRandom
 	/// 등록된 seed와 (userId, tick, 길이)만으로 전체 내용을 재현할 수 있다.
 	/// 첫 64바이트는 같은 (userId, tick)의 <see cref="GetBlockChaCha20(string, Int64)"/>와 동일하다.
 	/// </summary>
+	/// <remarks>
+	/// <paramref name="destination"/>이 비어 있으면 만들 keystream이 없으므로 <c>Shuffle</c>의 no-op과 같은 규칙을 따른다.
+	/// 인자 검증은 그대로 하지만 초기화 검사와 tick 발급은 하지 않고, <paramref name="tick"/>은
+	/// 발급되지 않았다는 뜻으로 <c>0</c>이 된다(발급된 tick은 항상 양수다).
+	/// </remarks>
 	/// <param name="userId">결과를 바인딩할 사용자 식별 문자열(빈 문자열이면 빈 사용자)</param>
 	/// <param name="destination">출력 버퍼(길이 제한 없음)</param>
-	/// <param name="tick">생성에 사용된 고유 틱 — Audit Log 저장용</param>
-	/// <exception cref="InvalidOperationException">Initialize()가 호출되지 않은 경우</exception>
+	/// <param name="tick">생성에 사용된 고유 틱 — Audit Log 저장용. 버퍼가 비어 있었으면 <c>0</c></param>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/>가 null인 경우</exception>
+	/// <exception cref="InvalidOperationException">버퍼가 비어 있지 않은데 Initialize()가 호출되지 않은 경우</exception>
 	/// <exception cref="ArgumentException"><paramref name="userId"/>에 짝이 맞지 않는 서로게이트가 있는 경우(생성 경로만 검사한다)</exception>
 	public static void Fill(string userId, Span<byte> destination, out Int64 tick)
 	{
-		ThrowIfNotReady(userId);
+		ThrowIfInvalidUserId(userId);
+		if (destination.IsEmpty)
+		{
+			tick = 0;   // 발급하지 않았음을 나타낸다.
+			return;
+		}
+
+		ThrowIfNotInitialized();
 		tick = GetUniqueExecutionTicks();
-		Fill(userId, tick, destination);
+		FillStream(_keyVecLow, _keyVecHigh, userId, tick, destination);
 	}
 
 	/// <summary>
@@ -1245,18 +1263,15 @@ public static class AuditableRandom
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
 	/// <param name="destination">출력 버퍼 — 생성 당시 길이 이하의 어떤 길이든 동일한 접두(prefix)를 얻는다</param>
+	/// <exception cref="ArgumentNullException"><paramref name="userId"/>가 null인 경우</exception>
 	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우(생성 경로는 음수 tick을 발급하지 않으므로 손상된 감사 로그)</exception>
 	/// <exception cref="InvalidOperationException">Initialize()가 호출되지 않은 경우</exception>
 	public static void Fill(string userId, Int64 tick, Span<byte> destination)
 	{
+		ArgumentNullException.ThrowIfNull(userId);
 		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfNotInitialized();
-
-		Span<byte> nonce = stackalloc byte[NonceSize];
-		BinaryPrimitives.WriteInt64BigEndian(nonce[..8], tick);
-		UInt32 counter = WriteUserIdHash(userId, nonce[8..]);
-
-		FillStreamCore(_keyVecLow, _keyVecHigh, counter, nonce, destination);
+		FillStream(_keyVecLow, _keyVecHigh, userId, tick, destination);
 	}
 
 	/// <summary>
@@ -1268,21 +1283,33 @@ public static class AuditableRandom
 	/// <param name="userId">생성 당시 사용한 사용자 식별 문자열</param>
 	/// <param name="tick">생성 당시 기록된 UniqueExecutionTick 값</param>
 	/// <param name="destination">출력 버퍼 — 생성 당시 길이 이하의 어떤 길이든 동일한 접두(prefix)를 얻는다</param>
-	/// <exception cref="ArgumentNullException">seed가 null인 경우</exception>
+	/// <exception cref="ArgumentNullException">seed 또는 userId가 null인 경우</exception>
 	/// <exception cref="ArgumentOutOfRangeException">tick이 음수인 경우(생성 경로는 음수 tick을 발급하지 않으므로 손상된 감사 로그)</exception>
 	/// <exception cref="ArgumentException">seed 길이가 32바이트가 아닌 경우</exception>
 	public static void Fill(byte[] seed, string userId, Int64 tick, Span<byte> destination)
 	{
 		ArgumentNullException.ThrowIfNull(seed);
+		ArgumentNullException.ThrowIfNull(userId);
 		ArgumentOutOfRangeException.ThrowIfNegative(tick);
 		ThrowIfInvalidSeedLength(seed);
 
+		FillStream(
+			Vector128.Create<byte>(seed.AsSpan(0, 16)).AsUInt32(),
+			Vector128.Create<byte>(seed.AsSpan(16, 16)).AsUInt32(),
+			userId, tick, destination);
+	}
+
+	/// <summary>
+	/// (tick, userId)로 nonce와 시작 counter를 구성해 destination 전체를 채운다.
+	/// 호출자가 인자 검증·초기화 검사·tick 확보를 마친 뒤에만 부른다.
+	/// </summary>
+	private static void FillStream(Vector128<UInt32> keyLow, Vector128<UInt32> keyHigh,
+		string userId, Int64 tick, Span<byte> destination)
+	{
 		Span<byte> nonce = stackalloc byte[NonceSize];
 		BinaryPrimitives.WriteInt64BigEndian(nonce[..8], tick);
 		UInt32 counter = WriteUserIdHash(userId, nonce[8..]);
 
-		Vector128<UInt32> keyLow = Vector128.Create<byte>(seed.AsSpan(0, 16)).AsUInt32();
-		Vector128<UInt32> keyHigh = Vector128.Create<byte>(seed.AsSpan(16, 16)).AsUInt32();
 		FillStreamCore(keyLow, keyHigh, counter, nonce, destination);
 	}
 
@@ -1297,9 +1324,7 @@ public static class AuditableRandom
 		// 쓰는 counter 구간은 [counter, counter + blocks - 1]이며, blocks가 2^32 이하인 한 (시작값에서
 		// 2의 보수로 랩되더라도) 모든 블록의 counter가 서로 달라 keystream이 겹치지 않는다.
 		// Span<byte>의 길이는 Int32(<= ~2GiB, 약 3355만 블록)라 단일 호출에서 이 한계를 넘는 것은 불가능하므로
-		// 런타임 가드 없이 불변식만 디버그에서 검증한다.
-		Debug.Assert((destination.Length + (BlockSize - 1L)) / BlockSize <= (1L << 32),
-			"Fill 길이가 ChaCha20 counter 주기(2^32블록)를 넘어 keystream이 재사용될 수 있습니다.");
+		// 가드를 두지 않는다(타입이 보장하는 불변식이라 검사식을 써도 항상 참이다).
 
 		while (destination.Length >= BlockSize)
 		{
@@ -1403,12 +1428,12 @@ public static class AuditableRandom
 	}
 
 	/// <summary>
-	/// (tick, userId)로 nonce를 구성해 destination(최소 64바이트)에 keystream을 채운다.
+	/// (tick, userId)로 nonce를 구성해 destination(최소 64바이트)에 전역 seed의 keystream을 채운다.
+	/// 초기화 검사는 호출자 몫이다 — 생성 경로는 tick 발급 전에 <see cref="ThrowIfNotReady"/>로 이미 검사하므로
+	/// 여기서 다시 하면 추출마다 volatile 읽기가 한 번 더 든다.
 	/// </summary>
 	private static void FillBlock(string userId, Int64 tick, Span<byte> destination)
 	{
-		ThrowIfNotInitialized();
-
 		Span<byte> nonce = stackalloc byte[NonceSize];
 		BinaryPrimitives.WriteInt64BigEndian(nonce[..8], tick);
 		UInt32 counter = WriteUserIdHash(userId, nonce[8..]);
