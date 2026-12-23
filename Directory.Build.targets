@@ -9,7 +9,9 @@
 	     CoreGenerateAssemblyInfo → File/InformationalVersion 속성을 AssemblyInfo.cs로 기록)보다
 	     반드시 먼저 실행돼야 한다. BeforeBuild에 걸면 publish/pack·일부 증분 경로에서 이들 뒤로 밀려
 	     기본값(1.0.0)이 스탬프되는 문제가 있었다. -->
-	<Target Name="GitInformation" BeforeTargets="GetAssemblyVersion;CoreGenerateAssemblyInfo">
+	<!-- GenerateNuspec도 포함해야 한다: GeneratePackageOnBuild=true이면 dotnet pack이 빌드 없이 패키징만
+	     하므로 위 두 타깃이 돌지 않아, 버전이 기본값(1.0.0)인 패키지가 만들어진다. -->
+	<Target Name="GitInformation" BeforeTargets="GetAssemblyVersion;CoreGenerateAssemblyInfo;GenerateNuspec">
 		<PropertyGroup>
 			<!-- version.json에서 Major 읽기 -->
 			<VersionJsonPath>$(MSBuildThisFileDirectory)version.json</VersionJsonPath>
@@ -25,8 +27,25 @@
 					ConsoleToMSBuild="true">
 			<Output TaskParameter="ConsoleOutput" PropertyName="GitBranchRaw" />
 		</Exec>
-		<!-- Git branchCommitCount -->
-		<Exec Command="git rev-list --count --since=&quot;$([System.DateTime]::UtcNow.ToString('yyyy-MM'))-01T00:00:00Z&quot; HEAD"
+		<!-- HEAD 커밋의 연-월(UTC, committer date). 빌드 시점이 아니라 커밋을 기준으로 삼아야 같은 커밋을
+		     언제 다시 빌드해도 같은 버전이 나온다. git에 넘길 % 기호는 Windows의 Exec(cmd 배치)에서만
+		     두 번 겹쳐 써야 한다. -->
+		<PropertyGroup>
+			<GitPercent>%25</GitPercent>
+			<GitPercent Condition=" '$(OS)' == 'Windows_NT' ">%25%25</GitPercent>
+		</PropertyGroup>
+		<Exec Command="git log -1 --date=iso-strict-local --format=$(GitPercent)cd HEAD"
+					WorkingDirectory="$(MSBuildThisFileDirectory)"
+					EnvironmentVariables="TZ=UTC"
+					StandardOutputImportance="Low"
+					ConsoleToMSBuild="true">
+			<Output TaskParameter="ConsoleOutput" PropertyName="GitCommitDateRaw" />
+		</Exec>
+		<PropertyGroup>
+			<GitCommitMonth>$([System.Text.RegularExpressions.Regex]::Match('$(GitCommitDateRaw)', '\d{4}-\d{2}').Value)</GitCommitMonth>
+		</PropertyGroup>
+		<!-- 커밋한 달의 1일(UTC) 이후 HEAD까지의 커밋 수 -->
+		<Exec Command="git rev-list --count --since=&quot;$(GitCommitMonth)-01T00:00:00Z&quot; HEAD"
 					WorkingDirectory="$(MSBuildThisFileDirectory)"
 					StandardOutputImportance="Low"
 					ConsoleToMSBuild="true">
@@ -38,11 +57,9 @@
 			<GitBranch>$([System.String]::Copy($(GitBranchRaw)).Trim())</GitBranch>
 			<GitBranchCommitCount>$([System.Text.RegularExpressions.Regex]::Match($([System.String]::Copy($(GitBranchCommitCountRaw)).Trim()), '(\d{1,4})$').Groups[1].Value)</GitBranchCommitCount>
 
-			<!-- 기본값 설정 -->
-			<CurrentYear>$([System.DateTime]::UtcNow.Year.ToString())</CurrentYear>
-			<CurrentMonth>$([System.DateTime]::UtcNow.Month.ToString('00'))</CurrentMonth>
-			<DateTimeVersion>$([System.Convert]::ToInt32($(CurrentYear.Substring(1))$(CurrentMonth)))</DateTimeVersion>
-			<!-- 3자리 SemVer: Major.DateTimeVersion(연월).CommitCount(월간 커밋수). minor 자리를 연월이 대체. -->
+			<!-- 커밋 연월(예: 2026-11 → 2611) -->
+			<DateTimeVersion>$([System.Convert]::ToInt32($(GitCommitMonth.Substring(1).Replace('-', ''))))</DateTimeVersion>
+			<!-- 3자리 SemVer: Major.DateTimeVersion(연월).CommitCount(커밋한 달의 커밋수). minor 자리를 연월이 대체. -->
 			<FullVersion>$(MajorVersion).$(DateTimeVersion).$(GitBranchCommitCount)</FullVersion>
 
 			<!-- 버전 정보 -->

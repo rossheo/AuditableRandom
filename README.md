@@ -290,7 +290,7 @@ dotnet build -c Release
 ```
 
 > 게시 전 변경사항을 **커밋·푸시**해야 SourceLink가 가리키는 커밋과 패키지에 담긴 소스가 일치한다.
-> 버전은 `version.json`의 `major`와 빌드 시점(연·월·월간 커밋수)으로 자동 결정된다.
+> 버전은 `version.json`의 `major`와 HEAD 커밋 기준 값(커밋 연·월(UTC), 그달 커밋수)으로 자동 결정된다.
 
 ## 벤치마크
 
