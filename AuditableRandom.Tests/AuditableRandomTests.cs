@@ -797,6 +797,10 @@ public class InitializeTests
 		Assert.False(AuditableRandom.Hits("hit-dbl-bound", -0.0, out Int64 negZeroTick));
 		Assert.True(negZeroTick > resume);
 
+		VerifyEveryValueOverloadReplays(seed);
+		VerifyOverloadsWithoutTickStayInRange();
+		VerifyFullyRejectedBlockRetriesWithNewTick(seed);
+
 		// 동시 발급 tick의 유일성. tick은 nonce 상위 8바이트라 두 추출이 같은 tick을 받으면
 		// 같은 (seed, nonce)로 keystream이 재사용된다 — 이 라이브러리에서 가장 무거운 계약이다.
 		// GetUniqueExecutionTicks를 손댈 때 조용히 깨질 수 있는 지점이라 명시적으로 고정한다.
@@ -866,6 +870,108 @@ public class InitializeTests
 
 		// 두 번째 Initialize는 예외.
 		Assert.Throws<InvalidOperationException>(() => AuditableRandom.Initialize(seed));
+	}
+
+	// 아래 도우미는 전역 초기화가 필요해 독립 테스트로 둘 수 없다. 위 테스트가 초기화를 마친 뒤 호출한다.
+
+	/// <summary>tick을 돌려주는 모든 값 오버로드의 결과가 AuditReplay로 그대로 재현되어야 한다.</summary>
+	private static void VerifyEveryValueOverloadReplays(byte[] seed)
+	{
+		const string U = "replay-user";
+		const string E = "";   // userId를 생략한 오버로드는 빈 사용자다.
+		for (Int32 k = 0; k < 200; k++)
+		{
+			Int64 t;
+			Assert.Equal(AuditableRandom.NextInt32(U, out t), AuditReplay.NextInt32(seed, U, t));
+			Assert.Equal(AuditableRandom.NextInt32(U, 7, out t), AuditReplay.NextInt32(seed, U, t, 7));
+			Assert.Equal(AuditableRandom.NextInt32(U, Int32.MinValue, 5, out t), AuditReplay.NextInt32(seed, U, t, Int32.MinValue, 5));
+			Assert.Equal(AuditableRandom.NextInt32(out t), AuditReplay.NextInt32(seed, E, t));
+			Assert.Equal(AuditableRandom.NextInt32(7, out t), AuditReplay.NextInt32(seed, E, t, 7));
+			Assert.Equal(AuditableRandom.NextInt32(-7, 7, out t), AuditReplay.NextInt32(seed, E, t, -7, 7));
+
+			Assert.Equal(AuditableRandom.NextInt64(U, out t), AuditReplay.NextInt64(seed, U, t));
+			Assert.Equal(AuditableRandom.NextInt64(U, 7L, out t), AuditReplay.NextInt64(seed, U, t, 7L));
+			Assert.Equal(AuditableRandom.NextInt64(U, Int64.MinValue, 5L, out t), AuditReplay.NextInt64(seed, U, t, Int64.MinValue, 5L));
+			Assert.Equal(AuditableRandom.NextInt64(out t), AuditReplay.NextInt64(seed, E, t));
+			Assert.Equal(AuditableRandom.NextInt64(7L, out t), AuditReplay.NextInt64(seed, E, t, 7L));
+			Assert.Equal(AuditableRandom.NextInt64(-7L, 7L, out t), AuditReplay.NextInt64(seed, E, t, -7L, 7L));
+
+			Assert.Equal(AuditableRandom.NextUInt32(U, out t), AuditReplay.NextUInt32(seed, U, t));
+			Assert.Equal(AuditableRandom.NextUInt32(U, 7u, out t), AuditReplay.NextUInt32(seed, U, t, 7u));
+			Assert.Equal(AuditableRandom.NextUInt32(U, 3u, 9u, out t), AuditReplay.NextUInt32(seed, U, t, 3u, 9u));
+			Assert.Equal(AuditableRandom.NextUInt32(out t), AuditReplay.NextUInt32(seed, E, t));
+			Assert.Equal(AuditableRandom.NextUInt32(7u, out t), AuditReplay.NextUInt32(seed, E, t, 7u));
+			Assert.Equal(AuditableRandom.NextUInt32(3u, 9u, out t), AuditReplay.NextUInt32(seed, E, t, 3u, 9u));
+
+			Assert.Equal(AuditableRandom.NextUInt64(U, out t), AuditReplay.NextUInt64(seed, U, t));
+			Assert.Equal(AuditableRandom.NextUInt64(U, 7UL, out t), AuditReplay.NextUInt64(seed, U, t, 7UL));
+			Assert.Equal(AuditableRandom.NextUInt64(U, 3UL, 9UL, out t), AuditReplay.NextUInt64(seed, U, t, 3UL, 9UL));
+			Assert.Equal(AuditableRandom.NextUInt64(out t), AuditReplay.NextUInt64(seed, E, t));
+			Assert.Equal(AuditableRandom.NextUInt64(7UL, out t), AuditReplay.NextUInt64(seed, E, t, 7UL));
+			Assert.Equal(AuditableRandom.NextUInt64(3UL, 9UL, out t), AuditReplay.NextUInt64(seed, E, t, 3UL, 9UL));
+
+			Assert.Equal(AuditableRandom.NextDouble(U, out t), AuditReplay.NextDouble(seed, U, t));
+			Assert.Equal(AuditableRandom.NextDouble(out t), AuditReplay.NextDouble(seed, E, t));
+			Assert.Equal(AuditableRandom.NextSingle(U, out t), AuditReplay.NextSingle(seed, U, t));
+			Assert.Equal(AuditableRandom.NextSingle(out t), AuditReplay.NextSingle(seed, E, t));
+			Assert.Equal(AuditableRandom.Hits(U, 1, 3, out t), AuditReplay.Hits(seed, U, t, 1, 3));
+			Assert.Equal(AuditableRandom.Hits(1, 3, out t), AuditReplay.Hits(seed, E, t, 1, 3));
+			Assert.Equal(AuditableRandom.Hits(U, 0.3, out t), AuditReplay.Hits(seed, U, t, 0.3));
+			Assert.Equal(AuditableRandom.Hits(0.3, out t), AuditReplay.Hits(seed, E, t, 0.3));
+		}
+	}
+
+	/// <summary>tick을 버리는 짧은 오버로드는 재현할 수 없으므로 범위만 확인한다(인자가 뒤바뀐 위임을 잡는다).</summary>
+	private static void VerifyOverloadsWithoutTickStayInRange()
+	{
+		const string U = "short-user";
+		for (Int32 k = 0; k < 100; k++)
+		{
+			Assert.InRange(AuditableRandom.NextInt32(7), 0, 6);
+			Assert.InRange(AuditableRandom.NextInt32(100, 107), 100, 106);
+			Assert.InRange(AuditableRandom.NextInt32(U, 7), 0, 6);
+			Assert.InRange(AuditableRandom.NextInt32(U, 100, 107), 100, 106);
+			Assert.InRange(AuditableRandom.NextInt64(7L), 0L, 6L);
+			Assert.InRange(AuditableRandom.NextInt64(100L, 107L), 100L, 106L);
+			Assert.InRange(AuditableRandom.NextInt64(U, 7L), 0L, 6L);
+			Assert.InRange(AuditableRandom.NextInt64(U, 100L, 107L), 100L, 106L);
+			Assert.InRange(AuditableRandom.NextUInt32(7u), 0u, 6u);
+			Assert.InRange(AuditableRandom.NextUInt32(100u, 107u), 100u, 106u);
+			Assert.InRange(AuditableRandom.NextUInt32(U, 7u), 0u, 6u);
+			Assert.InRange(AuditableRandom.NextUInt32(U, 100u, 107u), 100u, 106u);
+			Assert.InRange(AuditableRandom.NextUInt64(7UL), 0UL, 6UL);
+			Assert.InRange(AuditableRandom.NextUInt64(U, 7UL), 0UL, 6UL);
+			Assert.InRange(AuditableRandom.NextUInt64(U, 100UL, 107UL), 100UL, 106UL);
+			Assert.InRange(AuditableRandom.NextDouble(), 0.0, Math.BitDecrement(1.0));
+			Assert.InRange(AuditableRandom.NextDouble(U), 0.0, Math.BitDecrement(1.0));
+			Assert.InRange(AuditableRandom.NextSingle(), 0.0f, MathF.BitDecrement(1.0f));
+			Assert.InRange(AuditableRandom.NextSingle(U), 0.0f, MathF.BitDecrement(1.0f));
+			Assert.True(AuditableRandom.Hits(3, 3));
+			Assert.False(AuditableRandom.Hits(U, 0, 3));
+			Assert.True(AuditableRandom.Hits(1.0));
+			Assert.False(AuditableRandom.Hits(U, 0.0));
+		}
+	}
+
+	/// <summary>
+	/// 블록의 모든 워드가 거부되면 새 tick으로 재시도하고 <b>성공한</b> tick을 돌려줘야 한다.
+	/// 폭 2^63+1은 블록 전체가 거부될 확률이 약 1/256이라, 5000회면 재시도가 없을 확률이 약 3e-9다.
+	/// resume이 10년 뒤라 같은 스레드의 tick은 발급마다 정확히 64씩 오르므로, 간격이 더 크면 재시도가 있었던 것이다.
+	/// </summary>
+	private static void VerifyFullyRejectedBlockRetriesWithNewTick(byte[] seed)
+	{
+		const UInt64 Range = (1UL << 63) + 1;
+		Int32 retries = 0;
+		AuditableRandom.NextUInt64("retry-user", out Int64 previous);
+		for (Int32 k = 0; k < 5_000; k++)
+		{
+			UInt64 value = AuditableRandom.NextUInt64("retry-user", Range, out Int64 tick);
+			Assert.Equal(value, AuditReplay.NextUInt64(seed, "retry-user", tick, Range));
+			if (tick - previous > 64)
+				retries++;
+			previous = tick;
+		}
+		Assert.True(retries > 0, "블록 전체 거부 후 재시도가 한 번도 일어나지 않았다");
 	}
 }
 

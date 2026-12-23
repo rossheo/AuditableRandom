@@ -43,12 +43,12 @@ AuditableRandom.Initialize(seed);
 Int32 dice = AuditableRandom.NextInt32("user-123", 1, 7, out Int64 tick); // [1, 7)
 // → dice와 (userId="user-123", tick)을 저장.
 
-// 3) 사후 재현(감사) — 동일 (userId, tick)으로 keystream 블록을 다시 만들어 검증한다.
-byte[] block = AuditableRandom.GetBlockChaCha20("user-123", tick);
-// 저장 당시와 동일한 추출 로직을 block에 적용하면 dice가 그대로 나온다.
+// 3) 사후 재현(감사) — 저장해 둔 (seed, userId, tick)과 같은 인자로 값을 다시 계산해 대조한다.
+Int32 replayed = AuditReplay.NextInt32(seed, "user-123", tick, 1, 7);
+// → replayed == dice. 메서드 이름과 범위 인자는 추출할 때와 똑같이 넘긴다.
 
-// 과거 seed로 재현해야 하면 명시적인 seed 오버로드를 쓴다(Initialize와 무관하게 동작).
-byte[] past = AuditableRandom.GetBlockChaCha20(oldSeed, "user-123", tick);
+// 원시 keystream 블록이 필요하면 블록 단위로 재현한다(seed를 넘기는 재현은 모두 Initialize와 무관하게 동작).
+byte[] block = AuditableRandom.GetBlockChaCha20(oldSeed, "user-123", tick);
 ```
 
 > `Initialize`는 프로세스 수명 동안 **한 번만** 성공한다(이중 호출 시 예외). seed는 정확히 32바이트여야 한다.
@@ -75,6 +75,7 @@ byte[] past = AuditableRandom.GetBlockChaCha20(oldSeed, "user-123", tick);
 | `Hits([userId,] probability[, out tick])` | 확률 `probability`(`[0,1]`)로 명중 여부. `NextDouble() < probability`로 판정. 정확한 유리수 확률은 정수 오버로드 권장(`0.3`은 이진 부동소수로 정확히 표현 불가) |
 | `Shuffle([userId,] collection[, out tick])` | Fisher-Yates 셔플. 원소 수와 무관하게 tick을 정확히 하나 소비한다 |
 | `Shuffle([seed,] userId, tick, collection)` | 저장된 tick으로 순열 재현(seed 생략 시 등록된 seed 사용) |
+| `AuditReplay.Next*/Hits(seed, userId, tick[, 범위])` | 저장된 tick으로 **값**을 재현. 이름과 범위 인자가 추출 메서드와 같다 |
 | `GetBlockChaCha20(...)` | 64바이트 keystream 블록 생성/재현 |
 | `Fill(...)` | 임의 길이 keystream 생성/재현(64바이트 블록마다 counter+1, RFC 8439 방식) |
 
@@ -193,7 +194,8 @@ AuditableRandom.Initialize(seed, resumeAfterTick: maxIssuedTick);
 ### 보안
 
 ChaCha20을 직접 구현한 라이브러리로 **독립적인 외부 암호 감사를 받지 않았다.** 비밀 seed가 유일한
-보안 경계이며, seed가 노출되면 `(userId, tick)`만으로 모든 출력을 재현할 수 있다. 보안 모델·전제와
+보안 경계이며, seed가 노출되면 `(userId, tick)`만으로 모든 출력을 재현할 수 있다. 재현은 "기록된 결과가 맞게
+계산됐는지"만 증명하며, 운영자가 여러 번 뽑아 유리한 결과만 기록하는 것은 막지 못한다. 보안 모델·전제와
 취약점 신고 절차는 [SECURITY.md](https://github.com/rossheo/AuditableRandom/blob/main/SECURITY.md) 참조.
 
 ## 통계 시뮬레이션: 1% 당첨과 연속 미당첨(TOP 3)
@@ -311,6 +313,9 @@ dotnet build -c Release
 
 > 게시 전 변경사항을 **커밋·푸시**해야 SourceLink가 가리키는 커밋과 패키지에 담긴 소스가 일치한다.
 > 버전은 `version.json`의 `major`와 HEAD 커밋 기준 값(커밋 연·월(UTC), 그달 커밋수)으로 자동 결정된다.
+
+> 패키징할 때 `PackageValidationBaselineVersion`에 적힌 공개 버전과 API 호환성을 비교한다. 게시한 뒤에는
+> [CHANGELOG.md](https://github.com/rossheo/AuditableRandom/blob/main/CHANGELOG.md)의 "미배포"를 그 버전으로 바꾸고 기준 버전도 올린다.
 
 ## 벤치마크
 

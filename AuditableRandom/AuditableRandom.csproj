@@ -31,6 +31,13 @@
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+
+    <PackageReleaseNotes>https://github.com/rossheo/AuditableRandom/blob/main/CHANGELOG.md</PackageReleaseNotes>
+
+    <!-- 패키징할 때 직전 공개 버전과 공개 API를 비교해, 호환성이 깨지면 빌드를 실패시킨다.
+         새 버전을 게시한 뒤에는 기준 버전을 그 버전으로 올린다. -->
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <PackageValidationBaselineVersion>1.2611.2</PackageValidationBaselineVersion>
   </PropertyGroup>
 
   <ItemGroup>

@@ -135,6 +135,38 @@ public class GoldenVectorTests
 		Assert.Equal(v.Shuffle1000Sha256, Convert.ToHexString(SHA256.HashData(bytes)));
 	}
 
+	/// <summary>공개 재현 API가 같은 정답값을 내는지 확인한다.</summary>
+	[Theory]
+	[MemberData(nameof(Numbers))]
+	public void AuditReplay_MatchesGolden(Int32 number)
+	{
+		Vector v = Vectors[number - 1];
+		(string u, Int64 t) = (v.UserId, v.Tick);
+		byte[] block = Convert.FromHexString(v.Block);
+
+		Assert.Equal(BinaryPrimitives.ReadUInt32BigEndian(block), AuditReplay.NextUInt32(Seed, u, t));
+		Assert.Equal(BinaryPrimitives.ReadInt32BigEndian(block), AuditReplay.NextInt32(Seed, u, t));
+		Assert.Equal(BinaryPrimitives.ReadUInt64BigEndian(block), AuditReplay.NextUInt64(Seed, u, t));
+		Assert.Equal(BinaryPrimitives.ReadInt64BigEndian(block), AuditReplay.NextInt64(Seed, u, t));
+
+		Assert.Equal(v.Max6, AuditReplay.NextUInt32(Seed, u, t, 6u));
+		Assert.Equal((Int32)v.Max6, AuditReplay.NextInt32(Seed, u, t, 6));
+		Assert.Equal((Int32)v.Max6 - 3, AuditReplay.NextInt32(Seed, u, t, -3, 3));
+		Assert.Equal(v.Max6 + 10, AuditReplay.NextUInt32(Seed, u, t, 10u, 16u));
+		// 폭이 Int32/Int64 범위를 넘는 구간(2^31+1, 2^63+1)까지 확인한다.
+		Assert.Equal(v.Max2Pow31Plus1, AuditReplay.NextUInt32(Seed, u, t, (1u << 31) + 1));
+		Assert.Equal((Int32)(v.Max2Pow31Plus1 - 2L), AuditReplay.NextInt32(Seed, u, t, -2, Int32.MaxValue));
+		Assert.Equal(v.Max1E12, AuditReplay.NextUInt64(Seed, u, t, 1_000_000_000_000UL));
+		Assert.Equal((Int64)v.Max1E12, AuditReplay.NextInt64(Seed, u, t, 1_000_000_000_000L));
+		Assert.Equal(v.Max2Pow63Plus1, AuditReplay.NextUInt64(Seed, u, t, (1UL << 63) + 1));
+		Assert.Equal(unchecked((Int64)(v.Max2Pow63Plus1 - 2)), AuditReplay.NextInt64(Seed, u, t, -2, Int64.MaxValue));
+
+		Assert.Equal(v.DoubleNumerator / 9007199254740992.0, AuditReplay.NextDouble(Seed, u, t));
+		Assert.Equal(v.SingleNumerator / 16777216.0f, AuditReplay.NextSingle(Seed, u, t));
+		Assert.Equal(v.Max6 < 2, AuditReplay.Hits(Seed, u, t, 2, 6));
+		Assert.Equal(v.DoubleNumerator / 9007199254740992.0 < 0.5, AuditReplay.Hits(Seed, u, t, 0.5));
+	}
+
 	/// <summary>모든 워드가 거부되면 false를 돌려, 생성 경로가 새 tick으로 재시도하게 해야 한다.</summary>
 	[Fact]
 	public void TryReduceBlock_AllWordsRejected_ReturnsFalse()

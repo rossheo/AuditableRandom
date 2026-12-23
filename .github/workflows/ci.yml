@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # SIMD 경로와 타임스탬프 주파수가 플랫폼마다 다르므로 x64·ARM64, Windows·Linux를 모두 확인한다.
+        os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # 버전이 그달 커밋 수로 정해지므로 전체 이력이 필요하다.
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      # Release 빌드는 패키지도 만들므로 공개 API 호환성 검사까지 함께 돈다.
+      - run: dotnet build -c Release -warnaserror
+      - run: dotnet test -c Release --no-build
