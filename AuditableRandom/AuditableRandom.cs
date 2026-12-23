@@ -52,7 +52,8 @@ public static class AuditableRandom
 
 	// tick의 기본 베이스로 프로세스 시작 시각(UTC)을 쓰고, 이후 증분은 고해상도 타임스탬프로 만든다.
 	// 실제 증가는 슬롯 카운터 단위로 일어난다(GetUniqueExecutionTicks 참고).
-	// 단, system clock은 뒤로 갈 수 있어 재시작 간 tick 구간 분리는 보장되지 않는다.
+	// 단, 재시작 간 tick 구간 분리는 보장되지 않는다. 추출이 몰리면 슬롯 카운터가 시각을 앞질러 달리므로
+	// 시계가 정상이어도 재시작 후 tick이 이전 실행의 구간과 겹칠 수 있고, system clock이 뒤로 가도 마찬가지다.
 	// 같은 seed를 재사용할 때의 재시작 간 유일성은 Initialize(seed, resumeAfterTick)로 보강해야 한다.
 	private static readonly Int64 _tickBase = DateTime.UtcNow.Ticks;
 	private static readonly Int64 _startTimestamp = Stopwatch.GetTimestamp();
@@ -174,7 +175,9 @@ public static class AuditableRandom
 	/// 그 오버로드만 쓰면 발급된 tick을 빠짐없이 관측할 수 있다. 멀티스레드로 추출한다면 마지막에 관측한 tick이 아니라
 	/// 최댓값을 기록해야 한다 — tick의 대소는 같은 스레드 안에서만 발급 순서와 일치하므로
 	/// 나중에 발급된 tick이 더 작을 수 있다.
-	/// 0이면 system clock 기준만 사용하며 재시작 간 유일성은 보장되지 않는다.
+	/// 0이면 system clock 기준만 사용하며 재시작 간 유일성은 보장되지 않는다. 추출이 몰리면(슬롯당 초당 약 15.6만 회 초과)
+	/// tick이 시각을 앞지르므로, <b>시계가 정상이어도</b> 재시작 후 이전 실행의 tick과 결과가 그대로 반복될 수 있다.
+	/// 비정상 종료로 최댓값을 저장하지 못한 경우도 보호되지 않는다(대책은 README "재시작 간 nonce 유일성 보장" 참조).
 	/// 이 값은 같은 seed의 순차 재시작만 보호한다. 같은 seed로 <b>동시에</b> 도는 다른 프로세스와의 tick 겹침은
 	/// 막지 못하므로, 동시에 실행되는 인스턴스에는 서로 다른 seed를 등록해야 한다.
 	/// </param>
@@ -436,12 +439,8 @@ public static class AuditableRandom
 		{
 			tick = GetUniqueExecutionTicks();
 			FillBlock(userId, tick, block);
-			for (Int32 i = 0; i <= BlockSize - 4; i += 4)
-			{
-				UInt32 raw = BinaryPrimitives.ReadUInt32BigEndian(block.Slice(i, 4));
-				if (TryReduce(raw, maxExclusive, out UInt32 value))
-					return value;
-			}
+			if (TryReduceBlock(block, maxExclusive, out UInt32 value))
+				return value;
 		}
 	}
 
@@ -526,12 +525,8 @@ public static class AuditableRandom
 		{
 			tick = GetUniqueExecutionTicks();
 			FillBlock(userId, tick, block);
-			for (Int32 i = 0; i <= BlockSize - 8; i += 8)
-			{
-				UInt64 raw = BinaryPrimitives.ReadUInt64BigEndian(block.Slice(i, 8));
-				if (TryReduce(raw, maxExclusive, out UInt64 value))
-					return value;
-			}
+			if (TryReduceBlock(block, maxExclusive, out UInt64 value))
+				return value;
 		}
 	}
 
@@ -573,8 +568,7 @@ public static class AuditableRandom
 		Span<byte> block = stackalloc byte[BlockSize];
 		tick = GetUniqueExecutionTicks();
 		FillBlock(userId, tick, block);
-		UInt64 raw = BinaryPrimitives.ReadUInt64BigEndian(block[..8]);
-		return (raw >> 11) * (1.0 / (1UL << 53));
+		return DoubleFromBlock(block);
 	}
 
 	/// <summary>빈 사용자로 <c>[0, 1)</c> 단정밀도 실수를 뽑는다.</summary>
@@ -615,8 +609,7 @@ public static class AuditableRandom
 		Span<byte> block = stackalloc byte[BlockSize];
 		tick = GetUniqueExecutionTicks();
 		FillBlock(userId, tick, block);
-		UInt32 raw = BinaryPrimitives.ReadUInt32BigEndian(block[..4]);
-		return (raw >> 8) * (1.0f / (1U << 24));
+		return SingleFromBlock(block);
 	}
 
 	/// <summary>빈 사용자로 확률 <c>numerator/denominator</c>로 명중(당첨) 여부를 뽑는다.</summary>
@@ -1103,6 +1096,44 @@ public static class AuditableRandom
 		// threshold = 2^64 mod range.
 		return low >= range || low >= unchecked(0UL - range) % range;
 	}
+
+	/// <summary>
+	/// 블록을 앞에서부터 big-endian 워드로 훑어 처음 수락된 값을 <c>[0, range)</c>로 돌려준다(AUDIT.md §3).
+	/// 모든 워드가 거부되면 false를 반환한다(호출자가 새 tick의 블록으로 재시도).
+	/// 아래 유도 함수들과 함께, 고정 정답값(AUDIT.md §5) 테스트를 위해 internal로 공개한다.
+	/// </summary>
+	internal static bool TryReduceBlock(ReadOnlySpan<byte> block, UInt32 range, out UInt32 value)
+	{
+		for (Int32 i = 0; i <= BlockSize - 4; i += 4)
+		{
+			UInt32 raw = BinaryPrimitives.ReadUInt32BigEndian(block.Slice(i, 4));
+			if (TryReduce(raw, range, out value))
+				return true;
+		}
+		value = 0;
+		return false;
+	}
+
+	/// <inheritdoc cref="TryReduceBlock(ReadOnlySpan{byte}, UInt32, out UInt32)"/>
+	internal static bool TryReduceBlock(ReadOnlySpan<byte> block, UInt64 range, out UInt64 value)
+	{
+		for (Int32 i = 0; i <= BlockSize - 8; i += 8)
+		{
+			UInt64 raw = BinaryPrimitives.ReadUInt64BigEndian(block.Slice(i, 8));
+			if (TryReduce(raw, range, out value))
+				return true;
+		}
+		value = 0;
+		return false;
+	}
+
+	/// <summary>블록 앞 8바이트로 <c>[0, 1)</c> double을 유도한다(AUDIT.md §3.2).</summary>
+	internal static double DoubleFromBlock(ReadOnlySpan<byte> block) =>
+		(BinaryPrimitives.ReadUInt64BigEndian(block) >> 11) * (1.0 / (1UL << 53));
+
+	/// <summary>블록 앞 4바이트로 <c>[0, 1)</c> float을 유도한다(AUDIT.md §3.2).</summary>
+	internal static float SingleFromBlock(ReadOnlySpan<byte> block) =>
+		(BinaryPrimitives.ReadUInt32BigEndian(block) >> 8) * (1.0f / (1U << 24));
 
 	/// <summary>
 	/// ChaCha20으로 64바이트 keystream 블록을 새 틱으로 생성해 반환한다.
